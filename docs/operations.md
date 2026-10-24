@@ -94,3 +94,13 @@ OpenCode 只是一个消费者：`project=opencode`、`target=opencode`。
 
 本仓库的 `zenpool/contrib/opencode_policy.py` 只在兼容旧 `/report` 时使用；
 新项目应直接传 `action`。
+
+从旧的合并部署升级时，`zenpool.service` 必须显式加：
+
+```text
+--legacy-project opencode
+--legacy-target opencode
+--legacy-proxyfile /opt/zenpool/work/pool/opencode2api-proxies.txt
+```
+
+否则 `/report` 默认关闭。
