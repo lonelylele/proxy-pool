@@ -1,0 +1,29 @@
+# 示例：只暴露多租户 API，不暴露代理入口。
+#
+# 代理入口 127.0.0.1:28080 不建议直接公网暴露；项目优先走
+# SSH 隧道或 WireGuard 访问，或另建受控的 CONNECT 入口。
+#
+# DNS 必须是灰云 / DNS only；改完执行：
+#   caddy validate --config /etc/caddy/Caddyfile
+#   systemctl reload caddy
+
+pool.example.com {
+	encode zstd gzip
+
+	request_body {
+		max_size 1MB
+	}
+
+	header {
+		X-Content-Type-Options nosniff
+		Referrer-Policy strict-origin-when-cross-origin
+		-Server
+	}
+
+	@pool_api path /v1/*
+	handle @pool_api {
+		reverse_proxy 127.0.0.1:28082
+	}
+
+	respond 404
+}

@@ -1,0 +1,30 @@
+[Unit]
+Description=ZenPool proxy pool service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=zenpool
+Group=zenpool
+WorkingDirectory=/opt/zenpool
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/zenpool/.venv/bin/python /opt/zenpool/scripts/pool_service.py \
+  --subscriptions /opt/zenpool/subscriptions.txt \
+  --state /opt/zenpool/work/pool \
+  --mihomo /opt/zenpool/bin/mihomo \
+  --skip-geo \
+  --proxy-port 28080 \
+  --control-port 28082 \
+  --concurrency 8 \
+  --max-leases-per-slot 50 \
+  --health-interval 30 \
+  --project-refresh-seconds 5
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=30
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,18 @@
+__pycache__/
+*.pyc
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+
+# runtime data and vendored binaries
+work/
+subs/
+tools/
+refs/
+opencode2api.env
+**/feedback-token.txt
+**/gateway-password.txt
+
+# subscription credentials
+订阅拉取地址.txt
+subscriptions.txt

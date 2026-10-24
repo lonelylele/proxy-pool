@@ -1,0 +1,20 @@
+[Unit]
+Description=OpenCode2API gateway with ZenPool feedback
+After=zenpool.service network-online.target
+Wants=zenpool.service
+
+[Service]
+Type=simple
+User=zenpool
+Group=zenpool
+WorkingDirectory=/opt/zenpool
+EnvironmentFile=/opt/zenpool/opencode2api.env
+ExecStart=/opt/zenpool/bin/opencode2api -config /opt/zenpool/config.json
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
