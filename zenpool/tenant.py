@@ -21,7 +21,6 @@ from typing import Any, Mapping
 
 from .mihomo import port_open
 from .model import SlotState
-from .contrib.opencode_policy import Signal, classify
 from .store import PoolStore, StoredMember
 
 __all__ = [
@@ -718,6 +717,8 @@ class LeaseManager:
                       body: str = "", transport_error: str = "",
                       model: str = "", ttft_ms: int = 0) -> dict:
         """Compatibility adapter for a consumer that reports raw responses."""
+        from .contrib.opencode_policy import Signal, classify
+
         verdict = classify(status, headers, body)
         reason = verdict.matched or verdict.message or transport_error or verdict.signal.value
         if verdict.signal is Signal.OK:

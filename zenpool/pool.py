@@ -10,7 +10,6 @@ from typing import Callable, Mapping
 
 from .mihomo import Listener, MihomoProcess, port_open, render_config, wait_ports
 from .model import ExitMode, Node, ProbeResult, SlotState
-from .contrib.opencode_policy import Action, ExitMode as RiskExitMode, Signal, classify, decide
 from .store import PoolStore, StoredMember
 
 
@@ -153,6 +152,11 @@ class PoolManager:
     def report(self, *, slot_port: int, status: int, headers: Mapping[str, str] | None = None,
                body: str = "", transport_error: str = "", model: str = "",
                ttft_ms: int = 0) -> dict:
+        # Legacy OpenCode compatibility only; the generic core does not import
+        # target-specific policy unless this path is actually used.
+        from .contrib.opencode_policy import (
+            Action, ExitMode as RiskExitMode, Signal, classify, decide,
+        )
         members = self.store.list_members()
         member = next((m for m in members if m.port == slot_port), None)
         if member is None:
