@@ -105,6 +105,25 @@ curl -sS http://127.0.0.1:28082/v1/leases/$LEASE_ID/report \
 
 外部项目优先使用 SSH 隧道或 WireGuard；不要直接公网暴露 HTTP CONNECT 代理。
 
+### 可选：legacy 消费者
+
+如果某个消费者仍想回传原始响应，而不是自己判定 `action`，可以启用 legacy
+入口：
+
+```text
+--legacy-project opencode
+--legacy-target opencode
+--legacy-proxyfile /opt/zenpool/work/pool/opencode2api-proxies.txt
+```
+
+启用后：
+
+- `POST /report` 接受原始 `status` / `headers` / `body` / `model` / `ttft_ms`
+- 池子用 `zenpool/contrib/opencode_policy.py` 分类
+- 该消费者得到自己的过滤后 proxyfile，其封禁不影响其他项目
+
+不启用时这是一个纯多租户池，没有 `/report` 兼容行为。
+
 ## 安全
 
 不要提交：
