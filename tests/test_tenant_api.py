@@ -9,7 +9,7 @@ from http.client import HTTPConnection
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from scripts.pool_service import ControlServer, make_handler
+from scripts.pool_service import ControlServer, LegacyConsumer, make_handler
 from tests.test_pool import result
 from zenpool.mihomo import MihomoProcess
 from zenpool.pool import PoolManager, PoolSettings
@@ -49,9 +49,10 @@ class TestTenantAPI(unittest.TestCase):
         self.leases = LeaseManager(self.tenants, self.store, gateway_port=28080,
                                    gateway_password="pw")
         self.token = "feedback-token"
+        self.legacy = LegacyConsumer("opencode", "opencode", self.base, self.opencode)
         self.server = ControlServer(
             ("127.0.0.1", 0),
-            make_handler(self.manager, self.token, self.leases, (self.base, self.opencode)),
+            make_handler(self.manager, self.token, self.leases, self.legacy),
         )
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()

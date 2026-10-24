@@ -9,6 +9,7 @@ import json
 import sys
 import threading
 import time
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -106,8 +107,23 @@ class ControlServer(ThreadingHTTPServer):
     allow_reuse_address = True
 
 
+@dataclass(frozen=True)
+class LegacyConsumer:
+    """A consumer that still reports raw responses to /report.
+
+    The general-purpose pool only executes actions. A legacy consumer keeps its
+    old raw-response endpoint, and gets its own filtered proxyfile from the
+    shared base file so its bans never hide slots from other projects.
+    """
+
+    project: str
+    target: str
+    base_file: Path
+    out_file: Path
+
+
 def make_handler(manager: PoolManager, token: str, leases: LeaseManager | None = None,
-                 project_files: tuple[Path, Path] | None = None):
+                 legacy: LegacyConsumer | None = None):
     class Handler(BaseHTTPRequestHandler):
         server_version = "zenpool-control/2.0"
 
@@ -157,10 +173,11 @@ def make_handler(manager: PoolManager, token: str, leases: LeaseManager | None =
             return project
 
         def _refresh_project(self) -> None:
-            if leases is None or project_files is None:
+            if leases is None or legacy is None:
                 return
             try:
-                leases.refresh_proxyfile("opencode", "opencode", *project_files)
+                leases.refresh_proxyfile(legacy.project, legacy.target,
+                                         legacy.base_file, legacy.out_file)
             except Exception as exc:
                 print(f"project proxyfile refresh failed: {type(exc).__name__}: {exc}")
 
@@ -196,7 +213,7 @@ def make_handler(manager: PoolManager, token: str, leases: LeaseManager | None =
                     data = self._read_json()
                     if leases is not None:
                         result = leases.report_legacy(
-                            "opencode", "opencode", int(data["slot_port"]),
+                            legacy.project, legacy.target, int(data["slot_port"]),
                             status=int(data.get("status", 0)),
                             headers=data.get("headers") or {},
                             body=str(data.get("body") or "")[:48 * 1024],
@@ -313,6 +330,11 @@ def main() -> int:
     parser.add_argument("--max-leases-per-slot", type=int, default=50)
     parser.add_argument("--health-interval", type=float, default=30.0)
     parser.add_argument("--project-refresh-seconds", type=float, default=5.0)
+    # Optional: a legacy consumer that still posts raw responses to /report and
+    # receives its own filtered proxyfile. Leave empty for a pure tenant pool.
+    parser.add_argument("--legacy-project", default="")
+    parser.add_argument("--legacy-target", default="")
+    parser.add_argument("--legacy-proxyfile", default="")
     args = parser.parse_args()
 
     state = Path(args.state)
@@ -325,7 +347,6 @@ def main() -> int:
         gateway_password = __import__("secrets").token_urlsafe(32)
         gateway_password_file.write_text(gateway_password, encoding="utf-8")
     base_proxy_file = state / "pool-proxies.txt"
-    opencode_proxy_file = state / "opencode2api-proxies.txt"
     manager = PoolManager(
         store,
         MihomoProcess(Path(args.mihomo), state / "mihomo-pool", "http://127.0.0.1:19094"),
@@ -353,11 +374,17 @@ def main() -> int:
     leases = LeaseManager(tenants, store, gateway_port=args.proxy_port,
                           gateway_password=gateway_password,
                           max_leases_per_slot=args.max_leases_per_slot)
-    tenants.ensure_project("opencode", "opencode", token)
-    tenants.create_target("opencode", "opencode")
+    legacy: LegacyConsumer | None = None
+    if args.legacy_project:
+        legacy_target = args.legacy_target or args.legacy_project
+        legacy_out = Path(args.legacy_proxyfile) if args.legacy_proxyfile \
+            else state / "legacy-proxies.txt"
+        tenants.ensure_project(args.legacy_project, args.legacy_project, token)
+        tenants.create_target(args.legacy_project, legacy_target)
+        legacy = LegacyConsumer(args.legacy_project, legacy_target,
+                                base_proxy_file, legacy_out)
     control = ControlServer(("127.0.0.1", args.control_port),
-                            make_handler(manager, token, leases,
-                                         (base_proxy_file, opencode_proxy_file)))
+                            make_handler(manager, token, leases, legacy))
     refresh_hours = sorted({int(x.strip()) for x in args.refresh_hours.split(",") if x.strip()})
     if not refresh_hours or any(hour < 0 or hour > 23 for hour in refresh_hours):
         raise SystemExit("--refresh-hours must be comma-separated hours 0..23")
@@ -378,7 +405,9 @@ def main() -> int:
             refresh(manager, probe_core, ip_client, Path(args.subscriptions), args)
 
         gateway.start()
-        leases.refresh_proxyfile("opencode", "opencode", base_proxy_file, opencode_proxy_file)
+        if legacy is not None:
+            leases.refresh_proxyfile(legacy.project, legacy.target,
+                                     legacy.base_file, legacy.out_file)
         threading.Thread(target=control.serve_forever, name="zenpool-control", daemon=True).start()
         health = HealthMonitor(store, leases, manager, interval=args.health_interval)
         health.start()
@@ -386,13 +415,17 @@ def main() -> int:
         print(f"status: http://127.0.0.1:{args.control_port}/status")
         print(f"tenant status: http://127.0.0.1:{args.control_port}/v1/status")
         print(f"base proxyfile: {base_proxy_file}")
-        print(f"opencode2api proxyfile: {opencode_proxy_file}")
+        if legacy is not None:
+            print(f"legacy proxyfile: {legacy.out_file} "
+                  f"({legacy.project}/{legacy.target})")
 
         def refresh_project_proxyfile() -> None:
             while not shutdown.wait(max(1.0, args.project_refresh_seconds)):
+                if legacy is None:
+                    continue
                 try:
-                    leases.refresh_proxyfile("opencode", "opencode",
-                                             base_proxy_file, opencode_proxy_file)
+                    leases.refresh_proxyfile(legacy.project, legacy.target,
+                                             legacy.base_file, legacy.out_file)
                 except Exception as exc:
                     print(f"project proxyfile refresh failed: {type(exc).__name__}: {exc}")
 
