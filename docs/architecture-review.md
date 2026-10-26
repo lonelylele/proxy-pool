@@ -206,7 +206,8 @@ insufficient balance credit balance is too low
 2026-10-23 实测纠正了早期假设：免费额度是**按出口 IP** 的，不是按模型。
 
 - 同一个本机出口：第一次 `glm` 返回 200，第二次 `glm`、`deepseek`、`big-pickle` 全部 429，
-  且 `Retry-After` 约 20 小时（次日 08:00 重置）。
+  且 `Retry-After` 约 20 小时，计算出的恢复点是次日 08:00 HKT（00:00 UTC）。
+  这是上游 `Retry-After` 指向的时间，不代表官方承诺固定每日重置；OpenCode 已有“到点不重置”的 issue。
 - HK 直连、10 个全新的美国代理 IP，全部 429；换模型无效。
 - 因此按“IP + 模型”拆分会让一个已经耗尽的出口被其他模型反复试探，既浪费请求又拉长延迟。
 
