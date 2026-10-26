@@ -329,6 +329,10 @@ def main() -> int:
     parser.add_argument("--min-slots-for-bans", type=int, default=3)
     parser.add_argument("--max-leases-per-slot", type=int, default=50)
     parser.add_argument("--health-interval", type=float, default=30.0)
+    parser.add_argument("--health-failures", type=int, default=3)
+    parser.add_argument("--health-timeout", type=float, default=8.0)
+    parser.add_argument("--health-workers", type=int, default=8)
+    parser.add_argument("--health-target", default="https://www.gstatic.com/generate_204")
     parser.add_argument("--project-refresh-seconds", type=float, default=5.0)
     # Optional: a legacy consumer that still posts raw responses to /report and
     # receives its own filtered proxyfile. Leave empty for a pure tenant pool.
@@ -409,7 +413,10 @@ def main() -> int:
             leases.refresh_proxyfile(legacy.project, legacy.target,
                                      legacy.base_file, legacy.out_file)
         threading.Thread(target=control.serve_forever, name="zenpool-control", daemon=True).start()
-        health = HealthMonitor(store, leases, manager, interval=args.health_interval)
+        health = HealthMonitor(store, leases, manager, interval=args.health_interval,
+                               failures=args.health_failures, timeout=args.health_timeout,
+                               workers=args.health_workers, target=args.health_target,
+                               log=print)
         health.start()
         print(f"feedback token: {token_file}")
         print(f"status: http://127.0.0.1:{args.control_port}/status")

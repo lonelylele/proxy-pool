@@ -14,10 +14,13 @@ import secrets
 import sqlite3
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Mapping
+
+import requests
 
 from .mihomo import port_open
 from .model import SlotState
@@ -967,7 +970,9 @@ class HealthMonitor(threading.Thread):
 
     def __init__(self, pool: PoolStore, leases: LeaseManager, manager,
                  *, interval: float = 30.0, failures: int = 3,
-                 cooldown: float = 3600.0, log=None) -> None:
+                 cooldown: float = 3600.0,
+                 target: str = "https://www.gstatic.com/generate_204",
+                 timeout: float = 8.0, workers: int = 8, log=None) -> None:
         super().__init__(name="slot-health", daemon=True)
         self.pool = pool
         self.leases = leases
@@ -975,6 +980,9 @@ class HealthMonitor(threading.Thread):
         self.interval = max(5.0, interval)
         self.failures = max(1, failures)
         self.cooldown = max(60.0, cooldown)
+        self.target = target
+        self.timeout = max(1.0, timeout)
+        self.workers = max(1, workers)
         self.log = log or (lambda _message: None)
         self._stop = threading.Event()
         self._strikes: dict[str, int] = {}
@@ -990,12 +998,36 @@ class HealthMonitor(threading.Thread):
             except Exception as exc:  # pragma: no cover - defensive loop
                 self.log(f"health monitor error: {type(exc).__name__}: {exc}")
 
+    def _probe(self, port: int) -> bool:
+        """Check a real CONNECT + TLS + HTTP path, not just the listener."""
+        if not port_open(port, timeout=1.0):
+            return False
+        proxy = f"http://127.0.0.1:{port}"
+        session = requests.Session()
+        session.trust_env = False
+        try:
+            response = session.get(
+                self.target,
+                proxies={"http": proxy, "https": proxy},
+                timeout=self.timeout,
+            )
+            return 200 <= response.status_code < 400
+        except Exception:
+            return False
+        finally:
+            session.close()
+
     def _tick(self) -> None:
-        for member in self.pool.list_members(include_banned=False):
-            if member.port is None or member.state is not SlotState.ACTIVE:
-                self._strikes.pop(member.node.id, None)
-                continue
-            if port_open(member.port):
+        members = [
+            m for m in self.pool.list_members(include_banned=False)
+            if m.port is not None and m.state is SlotState.ACTIVE
+        ]
+        if not members:
+            return
+        with ThreadPoolExecutor(max_workers=self.workers) as executor:
+            results = list(executor.map(lambda m: (m, self._probe(m.port)), members))
+        for member, healthy in results:
+            if healthy:
                 self._strikes.pop(member.node.id, None)
                 self._tripped.discard(member.node.id)
                 continue
@@ -1005,10 +1037,10 @@ class HealthMonitor(threading.Thread):
                 continue
             self._tripped.add(member.node.id)
             evicted = self.leases.evict_node(member.node.id, "global_health")
-            self.log(f"global health: slot {member.port} ({member.exit_ip}) closed; "
-                     f"revoked {evicted} leases")
+            self.log(f"global health: slot {member.port} ({member.exit_ip}) failed "
+                     f"HTTPS probe {strikes} times; revoked {evicted} leases")
             self.pool.short_cool(member.node.id, until=time.time() + self.cooldown,
-                                 reason="global health: slot port closed", signal="s4")
+                                 reason="global health: HTTPS probe failed", signal="s4")
             try:
                 self.manager.reconcile(force=True)
             except Exception as exc:
