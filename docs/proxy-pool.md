@@ -79,17 +79,19 @@ POST /v1/leases/{id}/report {action, ttl_seconds}
 
 ## 全局健康
 
-`HealthMonitor` 每 30 秒检查活跃 slot 的本地端口：
+`HealthMonitor` 每 30 秒通过每个 slot 的本地代理发起一次真实 HTTPS 请求（CONNECT + TLS + HTTP），不只看端口：
 
 ```text
-连续 3 次端口不可用
+经 slot → https://www.gstatic.com/generate_204
+连续 3 次失败
   → 吊销所有项目在该 node 上的 lease
   → member 进入 degraded
   → reconcile 释放端口
   → 从 ready 补位
 ```
 
-项目回报的传输错误只写项目状态，不直接触发全局移除。
+这能抓住“端口还在 listen，但 CONNECT/TLS 已经坏了”的节点。
+项目回报的传输错误只写项目状态，不直接触发全局移除；目标级 429/403 也不会移除共享节点。
 
 ## 目录
 

@@ -63,7 +63,7 @@ systemctl restart opencode2api
 
 - 订阅拉取 + 探测：默认每天 09:00 / 15:00
 - 全量探测会重建 slot；`pool-proxies.txt` 更新后，`opencode2api-proxies.txt` 由后台线程每 5 秒重新过滤
-- 全局健康监控每 30 秒检查一次活跃 slot 端口
+- 全局健康监控每 30 秒并发探测一次：经每个 slot 的 CONNECT/TLS 请求一个中性 HTTPS 目标，连续 3 次失败才全局移除
 
 ## 备份
 
