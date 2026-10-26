@@ -379,7 +379,7 @@ def main() -> int:
         legacy_target = args.legacy_target or args.legacy_project
         legacy_out = Path(args.legacy_proxyfile) if args.legacy_proxyfile \
             else state / "legacy-proxies.txt"
-        tenants.ensure_project(args.legacy_project, args.legacy_project, token)
+        tenants.ensure_project(args.legacy_project, args.legacy_project, token, sync_key=True)
         tenants.create_target(args.legacy_project, legacy_target)
         legacy = LegacyConsumer(args.legacy_project, legacy_target,
                                 base_proxy_file, legacy_out)

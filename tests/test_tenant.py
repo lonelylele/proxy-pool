@@ -46,6 +46,14 @@ class TestTenantLeases(unittest.TestCase):
         self.pool.assign_ports(ids, 31000)
         self.pool.set_states(ids)
 
+    def test_ensure_project_can_sync_legacy_key(self):
+        project = self.tenants.ensure_project("legacy", "legacy", "old-key")
+        self.assertIsNotNone(self.tenants.authenticate("old-key"))
+        self.tenants.ensure_project("legacy", "legacy", "new-key", sync_key=True)
+        self.assertIsNotNone(self.tenants.authenticate("new-key"))
+        self.assertIsNone(self.tenants.authenticate("old-key"))
+        self.assertEqual(self.tenants.get_project("legacy").id, project.id)
+
     def test_sticky_lease_reuses_same_slot_and_session(self):
         self.activate([result("n1", "8.8.8.8"), result("n2", "1.1.1.1")])
         first = self.manager.lease(self.a, "site-a", "user-1")

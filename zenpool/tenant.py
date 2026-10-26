@@ -241,10 +241,14 @@ class TenantStore:
                        max_leases: int = DEFAULT_MAX_LEASES,
                        lease_ttl_seconds: int = DEFAULT_LEASE_TTL,
                        ban_ttl_seconds: int = DEFAULT_BAN_TTL,
-                       auto_rotate: bool = True) -> Project:
+                       auto_rotate: bool = True,
+                       sync_key: bool = False) -> Project:
         """Create a fixed-id project (the legacy OpenCode consumer) once."""
         existing = self.get_project(project_id)
         if existing is not None:
+            if sync_key and existing.key_hash != _key_hash(key):
+                self.set_key(project_id, key)
+                existing = self.get_project(project_id)
             return existing
         with self._lock, self._db:
             self._db.execute(
@@ -319,6 +323,14 @@ class TenantStore:
                 "SELECT * FROM projects WHERE key_hash=?", (_key_hash(key),)
             ).fetchone()
         return self._project(row) if row else None
+
+    def set_key(self, project_id: str, key: str) -> None:
+        with self._lock, self._db:
+            cur = self._db.execute(
+                "UPDATE projects SET key_hash=? WHERE id=?", (_key_hash(key), project_id)
+            )
+            if cur.rowcount == 0:
+                raise KeyError(f"unknown project {project_id}")
 
     def rotate_key(self, project_id: str) -> str:
         key = secrets.token_urlsafe(32)
