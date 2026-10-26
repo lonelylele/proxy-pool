@@ -748,6 +748,8 @@ class LeaseManager:
         if not base_path.exists():
             return 0
         states = self.tenants.states(project_id, target_id)
+        by_port = {m.port: m for m in self.pool.list_members(include_banned=False)
+                   if m.port is not None}
         now = time.time()
         kept: list[str] = []
         for line in base_path.read_text(encoding="utf-8").splitlines():
@@ -759,8 +761,7 @@ class LeaseManager:
                 kept.append(line)
                 continue
             port = int(match.group(1))
-            member = next((m for m in self.pool.list_members(include_banned=False)
-                           if m.port == port), None)
+            member = by_port.get(port)
             if member is None:
                 continue
             state = states.get(member.node.id)
