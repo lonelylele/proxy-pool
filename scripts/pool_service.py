@@ -107,23 +107,7 @@ class ControlServer(ThreadingHTTPServer):
     allow_reuse_address = True
 
 
-@dataclass(frozen=True)
-class LegacyConsumer:
-    """A consumer that still reports raw responses to /report.
-
-    The general-purpose pool only executes actions. A legacy consumer keeps its
-    old raw-response endpoint, and gets its own filtered proxyfile from the
-    shared base file so its bans never hide slots from other projects.
-    """
-
-    project: str
-    target: str
-    base_file: Path
-    out_file: Path
-
-
-def make_handler(manager: PoolManager, token: str, leases: LeaseManager | None = None,
-                 legacy: LegacyConsumer | None = None):
+def make_handler(manager: PoolManager, leases: LeaseManager | None = None):
     class Handler(BaseHTTPRequestHandler):
         server_version = "zenpool-control/2.0"
 
@@ -172,15 +156,6 @@ def make_handler(manager: PoolManager, token: str, leases: LeaseManager | None =
                 raise LeaseError(401, "unauthorized", "invalid project key")
             return project
 
-        def _refresh_project(self) -> None:
-            if leases is None or legacy is None:
-                return
-            try:
-                leases.refresh_proxyfile(legacy.project, legacy.target,
-                                         legacy.base_file, legacy.out_file)
-            except Exception as exc:
-                print(f"project proxyfile refresh failed: {type(exc).__name__}: {exc}")
-
         def do_GET(self):
             path = urlparse(self.path).path
             try:
@@ -206,35 +181,6 @@ def make_handler(manager: PoolManager, token: str, leases: LeaseManager | None =
         def do_POST(self):
             path = urlparse(self.path).path
             try:
-                if path == "/report":
-                    if self.headers.get("Authorization") != f"Bearer {token}":
-                        self._json(401, {"error": "unauthorized"})
-                        return
-                    data = self._read_json()
-                    if leases is not None:
-                        result = leases.report_legacy(
-                            legacy.project, legacy.target, int(data["slot_port"]),
-                            status=int(data.get("status", 0)),
-                            headers=data.get("headers") or {},
-                            body=str(data.get("body") or "")[:48 * 1024],
-                            transport_error=str(data.get("transport_error") or "")[:512],
-                            model=str(data.get("model") or "")[:256],
-                            ttft_ms=max(0, int(data.get("ttft_ms") or 0)),
-                        )
-                        self._refresh_project()
-                    else:
-                        result = manager.report(
-                            slot_port=int(data["slot_port"]),
-                            status=int(data.get("status", 0)),
-                            headers=data.get("headers") or {},
-                            body=str(data.get("body") or "")[:48 * 1024],
-                            transport_error=str(data.get("transport_error") or "")[:512],
-                            model=str(data.get("model") or "")[:256],
-                            ttft_ms=max(0, int(data.get("ttft_ms") or 0)),
-                        )
-                    self._json(200, result)
-                    return
-
                 if path == "/v1/lease":
                     project = self._project()
                     data = self._read_json()
@@ -273,14 +219,7 @@ def make_handler(manager: PoolManager, token: str, leases: LeaseManager | None =
             except LeaseError as exc:
                 self._lease_error(exc)
             except KeyError as exc:
-                if path == "/report":
-                    # A slot banned by an earlier report may already be
-                    # unassigned when a late in-flight attempt reports.
-                    self._json(200, {"ignored": "unassigned_slot",
-                                     "detail": str(exc)[:200]})
-                else:
-                    self._json(400, {"error": "invalid_request",
-                                     "detail": str(exc)[:200]})
+                self._json(400, {"error": "invalid_request", "detail": str(exc)[:200]})
             except (TypeError, ValueError) as exc:
                 self._json(400, {"error": "invalid_request", "detail": str(exc)[:200]})
             except Exception as exc:
@@ -325,20 +264,12 @@ def main() -> int:
     parser.add_argument("--proxy-user", default="")
     parser.add_argument("--proxy-password", default="")
     parser.add_argument("--refresh-hours", default="9,15")
-    parser.add_argument("--max-ban-fraction", type=float, default=0.30)
-    parser.add_argument("--min-slots-for-bans", type=int, default=3)
     parser.add_argument("--max-leases-per-slot", type=int, default=50)
     parser.add_argument("--health-interval", type=float, default=30.0)
     parser.add_argument("--health-failures", type=int, default=3)
     parser.add_argument("--health-timeout", type=float, default=8.0)
     parser.add_argument("--health-workers", type=int, default=8)
     parser.add_argument("--health-target", default="https://www.gstatic.com/generate_204")
-    parser.add_argument("--project-refresh-seconds", type=float, default=5.0)
-    # Optional: a legacy consumer that still posts raw responses to /report and
-    # receives its own filtered proxyfile. Leave empty for a pure tenant pool.
-    parser.add_argument("--legacy-project", default="")
-    parser.add_argument("--legacy-target", default="")
-    parser.add_argument("--legacy-proxyfile", default="")
     args = parser.parse_args()
 
     state = Path(args.state)
@@ -356,9 +287,7 @@ def main() -> int:
         MihomoProcess(Path(args.mihomo), state / "mihomo-pool", "http://127.0.0.1:19094"),
         base_proxy_file,
         settings=PoolSettings(external_controller="127.0.0.1:19094",
-                              gateway_port=args.proxy_port, gateway_password=gateway_password,
-                              max_ban_fraction=args.max_ban_fraction,
-                              min_slots_for_bans=args.min_slots_for_bans),
+                              gateway_port=args.proxy_port, gateway_password=gateway_password),
     )
     probe_core = MihomoProcess(Path(args.mihomo), state / "mihomo-probe", "http://127.0.0.1:19095")
     ip_client = ExitIPClient(quota=IpApiQuota(rate_per_min=40))
@@ -367,28 +296,13 @@ def main() -> int:
         username="*",
         password=gateway_password,
     ))
-    token_file = state / "feedback-token.txt"
-    if token_file.exists():
-        token = token_file.read_text(encoding="utf-8").strip()
-    else:
-        token = manager.feedback_token
-        token_file.write_text(token, encoding="utf-8")
 
     tenants = TenantStore(state / "tenants.sqlite3")
     leases = LeaseManager(tenants, store, gateway_port=args.proxy_port,
                           gateway_password=gateway_password,
                           max_leases_per_slot=args.max_leases_per_slot)
-    legacy: LegacyConsumer | None = None
-    if args.legacy_project:
-        legacy_target = args.legacy_target or args.legacy_project
-        legacy_out = Path(args.legacy_proxyfile) if args.legacy_proxyfile \
-            else state / "legacy-proxies.txt"
-        tenants.ensure_project(args.legacy_project, args.legacy_project, token, sync_key=True)
-        tenants.create_target(args.legacy_project, legacy_target)
-        legacy = LegacyConsumer(args.legacy_project, legacy_target,
-                                base_proxy_file, legacy_out)
     control = ControlServer(("127.0.0.1", args.control_port),
-                            make_handler(manager, token, leases, legacy))
+                            make_handler(manager, leases))
     refresh_hours = sorted({int(x.strip()) for x in args.refresh_hours.split(",") if x.strip()})
     if not refresh_hours or any(hour < 0 or hour > 23 for hour in refresh_hours):
         raise SystemExit("--refresh-hours must be comma-separated hours 0..23")
@@ -396,7 +310,6 @@ def main() -> int:
     shutdown = threading.Event()
     scheduler: threading.Thread | None = None
     health: HealthMonitor | None = None
-    project_thread: threading.Thread | None = None
     try:
         # Start from the last persisted candidates for immediate availability.
         try:
@@ -409,36 +322,15 @@ def main() -> int:
             refresh(manager, probe_core, ip_client, Path(args.subscriptions), args)
 
         gateway.start()
-        if legacy is not None:
-            leases.refresh_proxyfile(legacy.project, legacy.target,
-                                     legacy.base_file, legacy.out_file)
         threading.Thread(target=control.serve_forever, name="zenpool-control", daemon=True).start()
         health = HealthMonitor(store, leases, manager, interval=args.health_interval,
                                failures=args.health_failures, timeout=args.health_timeout,
                                workers=args.health_workers, target=args.health_target,
                                log=print)
         health.start()
-        print(f"feedback token: {token_file}")
         print(f"status: http://127.0.0.1:{args.control_port}/status")
         print(f"tenant status: http://127.0.0.1:{args.control_port}/v1/status")
         print(f"base proxyfile: {base_proxy_file}")
-        if legacy is not None:
-            print(f"legacy proxyfile: {legacy.out_file} "
-                  f"({legacy.project}/{legacy.target})")
-
-        def refresh_project_proxyfile() -> None:
-            while not shutdown.wait(max(1.0, args.project_refresh_seconds)):
-                if legacy is None:
-                    continue
-                try:
-                    leases.refresh_proxyfile(legacy.project, legacy.target,
-                                             legacy.base_file, legacy.out_file)
-                except Exception as exc:
-                    print(f"project proxyfile refresh failed: {type(exc).__name__}: {exc}")
-
-        project_thread = threading.Thread(target=refresh_project_proxyfile,
-                                          name="opencode-proxyfile", daemon=True)
-        project_thread.start()
 
         def schedule_refreshes() -> None:
             while not shutdown.is_set():
@@ -465,8 +357,6 @@ def main() -> int:
             health.join(timeout=5)
         if scheduler is not None:
             scheduler.join(timeout=5)
-        if project_thread is not None:
-            project_thread.join(timeout=2)
         control.shutdown()
         gateway.stop()
         probe_core.stop()

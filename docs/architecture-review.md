@@ -178,7 +178,7 @@ insufficient balance credit balance is too low
 
 以及：**任何 429 都直接算 S3**。
 
-> **已实现**：`zenpool/contrib/opencode_policy.py`（纯函数 `classify()` / `decide()` / `parse_retry_after()`），
+> **已实现**：`historical OpenCode policy (removed)`（纯函数 `classify()` / `decide()` / `parse_retry_after()`），
 > 单测 `tests/test_risk.py`（33 条，含真实抓包 fixture）。运行：
 > `python -m unittest discover -s tests -t .`
 >
@@ -541,11 +541,11 @@ def apply(pool: ProxyPoolManager, slot: EgressSlot,
 - `zenpool/gateway.py`：localhost HTTP forward proxy，Basic Auth 中 `slot-<port>` 固定到一个 slot；并发和 QPS 限制
 - `scripts/pool_service.py`：订阅拉取、初始建池、每日 09:00/15:00 本地时区重探、`/status` 和认证 `/report`、`--max-ban-fraction` / `--min-slots-for-bans`
 - `scripts/dev/smoke_pool.py`：本机 sink + mihomo + 池代理 gateway 进程级 smoke test
-- `zenpool/contrib/opencode_policy.py`：OpenCode 专用 S1–S5 分类（仅旧 `/report` 兼容用，核心不依赖）
+- `historical OpenCode policy (removed)`：OpenCode 专用 S1–S5 分类（仅旧 `/report` 兼容用，核心不依赖）
 
 当前 HK 运行策略：`--max-ban-fraction 1.0 --min-slots-for-bans 1`，即确认 S1 后直接踢出，只保留“活跃≤1”和“共享 IP 覆盖全部活跃 slot”两个防清空保护。成功响应会回报 `status=200`，slot 标记 `verified`，选择与网关游标都优先已验证出口。静态出口共享 `exit_ip` 仍会连坐封禁，可能连带封掉同 IP 上已验证的兄弟 slot。
 
-**仍待真实业务验证的边界**：HTTPS 正向代理无法读取目标 TLS 内的错误体，因此 OpenCode 由它自己的网关读取响应并回报。消费方可以选择直接传 `action`（推荐），也可以走旧 `/report` 让 `zenpool/contrib/opencode_policy.py` 分类。真实目标的错误措辞及 S1–S5 对应效果需真实请求验证。
+**仍待真实业务验证的边界**：HTTPS 正向代理无法读取目标 TLS 内的错误体，因此 OpenCode 由它自己的网关读取响应并回报。消费方可以选择直接传 `action`（推荐），也可以走旧 `/report` 让 `historical OpenCode policy (removed)` 分类。真实目标的错误措辞及 S1–S5 对应效果需真实请求验证。
 
 运行方式见 `README.md`。验证：`python -m unittest discover -s tests -t .`；进程级代理 smoke：`python scripts/dev/smoke_pool.py`。
 
@@ -568,7 +568,7 @@ Stage1 默认请求 HTTPS 轻量靶点，Stage2 使用 HTTPS IP 回显服务。�
 
 前文的试验统计需按证据范围理解：6 节点的小样本耗时外推不是全量实测；reload 未观察到短请求失败不能证明长连接和 SSE 安全；Q6 的 6 次 IP 不符中包含动态出口自然变化，因此不能全算切组竞态。S3 的额度归属已在 2026-10-23 用本机、HK 和 10 个代理实测：429 按出口 IP 生效，同一 IP 换模型仍然 429；因此当前改成 slot 级冷却，不再按模型拆分。
 
-HTTPS 明文响应反馈已由消费方网关接入：它读取上游状态码、body 和实际 `slot-<port>` 后异步回报池控制面。池子按 `action` 执行，或在旧 `/report` 下按 `zenpool/contrib/opencode_policy.py` 分类；回报失败不影响业务请求。
+HTTPS 明文响应反馈已由消费方网关接入：它读取上游状态码、body 和实际 `slot-<port>` 后异步回报池控制面。池子按 `action` 执行，或在旧 `/report` 下按 `historical OpenCode policy (removed)` 分类；回报失败不影响业务请求。
 
 
 ### 第 1 步：已完成 ✅（实测结论见 §0.5）

@@ -97,7 +97,6 @@ POST /v1/leases/{id}/report {action, ttl_seconds}
 
 ```text
 zenpool/                通用池核心
-  contrib/              可选的目标策略（如 OpenCode S1–S5）
 scripts/pool_service.py 常驻服务 + 控制 API
 scripts/pool_admin.py   项目管理 CLI
 docs/                   设计、API、运维

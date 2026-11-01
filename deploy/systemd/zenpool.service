@@ -19,10 +19,7 @@ ExecStart=/opt/zenpool/.venv/bin/python /opt/zenpool/scripts/pool_service.py \
   --concurrency 8 \
   --max-leases-per-slot 50 \
   --health-interval 30 \
-  --project-refresh-seconds 5 \
-  --legacy-project opencode \
-  --legacy-target opencode \
-  --legacy-proxyfile /opt/zenpool/work/pool/opencode2api-proxies.txt
+  --project-refresh-seconds 5
 Restart=on-failure
 RestartSec=10
 TimeoutStopSec=30

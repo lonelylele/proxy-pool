@@ -246,7 +246,7 @@ class TenantStore:
                        ban_ttl_seconds: int = DEFAULT_BAN_TTL,
                        auto_rotate: bool = True,
                        sync_key: bool = False) -> Project:
-        """Create a fixed-id project (the legacy OpenCode consumer) once."""
+        """Create a fixed-id project once."""
         existing = self.get_project(project_id)
         if existing is not None:
             if sync_key and existing.key_hash != _key_hash(key):
@@ -685,114 +685,6 @@ class LeaseManager:
 
     def evict_node(self, node_id: str, reason: str) -> int:
         return self.tenants.revoke_node_leases(node_id, reason)
-
-    def report_slot(self, project_id: str, target_id: str, slot_port: int,
-                    action: str, *, ttl_seconds: int | None = None,
-                    reason: str = "", status: int = 0,
-                    latency_ms: int = 0) -> dict:
-        """Record a slot-level report for a consumer that does not use leases."""
-        target = self.tenants.get_target(project_id, target_id)
-        if target is None:
-            raise LeaseError(404, "unknown_target", f"unknown target {target_id}")
-        member = next((m for m in self.pool.list_members(include_banned=False)
-                       if m.port == slot_port), None)
-        if member is None:
-            raise LeaseError(404, "unknown_slot", f"unknown slot {slot_port}")
-        project = self.tenants.get_project(project_id)
-        if project is None:
-            raise LeaseError(404, "unknown_project", f"unknown project {project_id}")
-        now = time.time()
-        action = action.lower()
-        if action == "ok":
-            self.tenants.record_ok(project_id, target_id, member.node.id, latency_ms)
-            if project_id == "opencode":
-                # Preserve the gateway's #verified/TTFT ranking for its own
-                # proxyfile without making this a global health signal.
-                self.pool.record_success(member.node.id, latency_ms)
-            self.tenants.event(project_id, target_id, member.node.id, slot_port,
-                               "ok", reason, status)
-            return {"action": "ok", "slot": slot_port, "node_id": member.node.id}
-        if action == "ignore":
-            self.tenants.event(project_id, target_id, member.node.id, slot_port,
-                               "ignore", reason, status)
-            return {"action": "ignore", "slot": slot_port, "node_id": member.node.id}
-        if action in _BLOCKING_STATES:
-            ttl = self._ban_ttl(project, ttl_seconds)
-            until = now + ttl
-            self.tenants.set_state(project_id, target_id, member.node.id,
-                                   action, until, reason or action)
-            self.tenants.event(project_id, target_id, member.node.id, slot_port,
-                               action, reason, status)
-            return {"action": action, "slot": slot_port, "node_id": member.node.id,
-                    "until": _iso(until)}
-        raise LeaseError(400, "invalid_action", "invalid slot report action")
-
-    def report_legacy(self, project_id: str, target_id: str, slot_port: int, *,
-                      status: int = 0, headers: Mapping[str, str] | None = None,
-                      body: str = "", transport_error: str = "",
-                      model: str = "", ttft_ms: int = 0) -> dict:
-        """Compatibility adapter for a consumer that reports raw responses."""
-        from .contrib.opencode_policy import Signal, classify
-
-        verdict = classify(status, headers, body)
-        reason = verdict.matched or verdict.message or transport_error or verdict.signal.value
-        if verdict.signal is Signal.OK:
-            action, ttl = "ok", None
-        elif verdict.signal is Signal.S1_IP_BANNED:
-            action, ttl = "ban", verdict.retry_after or 3600
-        elif verdict.signal is Signal.S3_QUOTA:
-            action, ttl = "quota", verdict.retry_after or 3600
-        elif verdict.signal is Signal.S4_TRANSPORT:
-            action, ttl = "cooldown", 15
-        else:
-            action, ttl = "ignore", None
-        if model:
-            reason = f"{reason} ({model})"
-        try:
-            return self.report_slot(project_id, target_id, slot_port, action,
-                                    ttl_seconds=ttl, reason=reason, status=status,
-                                    latency_ms=ttft_ms)
-        except LeaseError as exc:
-            if exc.code == "unknown_slot":
-                return {"ignored": "unassigned_slot", "detail": exc.message}
-            raise
-
-    def refresh_proxyfile(self, project_id: str, target_id: str,
-                          base_path: Path, out_path: Path) -> int:
-        """Write a project-filtered proxyfile from the pool's base proxyfile."""
-        if not base_path.exists():
-            return 0
-        states = self.tenants.states(project_id, target_id)
-        by_port = {m.port: m for m in self.pool.list_members(include_banned=False)
-                   if m.port is not None}
-        now = time.time()
-        kept: list[str] = []
-        for line in base_path.read_text(encoding="utf-8").splitlines():
-            line = line.strip()
-            if not line:
-                continue
-            match = re.search(r"slot-(\d+)", line)
-            if match is None:
-                kept.append(line)
-                continue
-            port = int(match.group(1))
-            member = by_port.get(port)
-            if member is None:
-                continue
-            state = states.get(member.node.id)
-            if state and state.state in _BLOCKING_STATES and state.until > now:
-                continue
-            if member.verified and not line.endswith("#verified"):
-                line += "#verified"
-            kept.append(line)
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        text = "\n".join(kept) + ("\n" if kept else "")
-        if out_path.exists() and out_path.read_text(encoding="utf-8") == text:
-            return len(kept)
-        temp = out_path.with_suffix(out_path.suffix + ".tmp")
-        temp.write_text(text, encoding="utf-8")
-        temp.replace(out_path)
-        return len(kept)
 
     # -- internals ----------------------------------------------------------
 

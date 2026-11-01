@@ -162,23 +162,3 @@ GET /v1/status?target=site-a
 | 429 | `no_eligible_slot` / `capacity_exceeded` | 带 `Retry-After` |
 | 503 | `no_healthy_slot` / `tenant_api_disabled` | 全局无健康 slot 或 API 未配置 |
 
-## 与 OpenCode 的关系
-
-OpenCode 使用固定项目：
-
-```text
-project = opencode
-target  = opencode
-```
-
-其 key 是 `work/pool/feedback-token.txt`。旧 `/report` 接口保留兼容，但只写 OpenCode 自己的项目状态，不再全局封禁共享 slot。
-
-## 暴露方式
-
-当前 API 只监听 `127.0.0.1:28082`。外部项目接入有三种方式：
-
-1. SSH 隧道
-2. Caddy 反代一个独立域名（示例见 `deploy/caddy/`）
-3. WireGuard / 内网
-
-代理入口 `127.0.0.1:28080` 同理，不建议直接公网暴露 HTTP CONNECT。

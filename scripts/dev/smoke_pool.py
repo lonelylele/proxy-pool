@@ -79,11 +79,9 @@ def main() -> int:
         node = Node(id="smoke-node", name="smoke-node", type="http", server="127.0.0.1",
                     port=sink.port, params={}, source="smoke")
         db = PoolStore(root / "pool.sqlite3")
-        token = "smoke-feedback-secret"
         password = "smoke-gateway-secret"
         pool_core = MihomoProcess(ROOT / "tools/mihomo/mihomo.exe", root / "mihomo-pool", f"http://{pool_api}")
-        manager = PoolManager(db, pool_core, root / "opencode2api-proxies.txt",
-                              feedback_token=token,
+        manager = PoolManager(db, pool_core, root / "proxies.txt",
                               settings=PoolSettings(base_port=31100, max_slots=4,
                                                     gateway_port=gateway_port, gateway_password=password,
                                                     external_controller=pool_api), log=print)

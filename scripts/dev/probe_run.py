@@ -3,7 +3,7 @@
 用法：
   python scripts/dev/probe_run.py                       # 用 subs/ 下全部订阅
   python scripts/dev/probe_run.py --limit 40 --samples 2
-  python scripts/dev/probe_run.py --target https://opencode.ai/
+  python scripts/dev/probe_run.py --target https://www.gstatic.com/generate_204
 
 产物：
   work/probe/report.json    结构化结果（后续池子直接吃这份）
@@ -161,7 +161,6 @@ def main() -> int:
                 "target": args.target,
                 "expect_status": args.expect_status,
                 "validation": "network_only",
-                "business_verified": False,
                 "elapsed_seconds": round(report.elapsed, 1),
                 "samples_requested": settings.samples,
                 "total": report.total,

@@ -1,8 +1,7 @@
 """Local HTTP forward proxy that pins each TCP tunnel to one active mihomo slot.
 
-The gateway deliberately does not inspect TLS payloads. HTTPS error feedback must be
-reported by an application that sees the decrypted response (for example, an
-instrumented opencode2api instance) through the authenticated control endpoint.
+The gateway deliberately does not inspect TLS payloads. Consumers report
+per-target outcomes through the tenant API instead.
 """
 from __future__ import annotations
 

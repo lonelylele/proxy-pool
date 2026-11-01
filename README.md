@@ -30,9 +30,6 @@ zenpool/                    通用池核心
   pool.py                   slot 选择、mihomo 应用、基础 proxyfile
   gateway.py                HTTP CONNECT 转发代理
   tenant.py                 项目/目标/租约/项目级信誉/健康监控
-  contrib/
-    opencode_policy.py      OpenCode 专用 S1–S5 分类（可选）
-
 scripts/
   pool_service.py           常驻服务 + 控制 API
   pool_admin.py             项目/目标管理 CLI
@@ -88,48 +85,17 @@ curl -sS http://127.0.0.1:28082/v1/leases/$LEASE_ID/report \
 
 ## 自定义策略
 
-通用池只执行项目给的 `action`，不需要内置目标语义。
-
-如果某个项目想回传原始 HTTP 响应，让池子代判，可以按
-`zenpool/contrib/opencode_policy.py` 的方式实现一个纯函数分类器，再通过
-`LeaseManager.report_legacy()` 或自己的适配层接入。核心不依赖它。
+通用池只执行项目给的 ction，不需要内置目标语义。如果某个消费者想回传原始
+HTTP 响应，可以在消费方自己实现分类器，再通过 /v1/lease + /v1/report
+调用池；池核心不包含任何具体目标的分类规则。
 
 ## 部署
-
-生产模板见 `deploy/`。控制 API 和代理入口默认只监听回环：
-
-```text
-127.0.0.1:28082  控制 API
-127.0.0.1:28080  代理入口
-```
-
-外部项目优先使用 SSH 隧道或 WireGuard；不要直接公网暴露 HTTP CONNECT 代理。
-
-### 可选：legacy 消费者
-
-如果某个消费者仍想回传原始响应，而不是自己判定 `action`，可以启用 legacy
-入口：
-
-```text
---legacy-project opencode
---legacy-target opencode
---legacy-proxyfile /opt/zenpool/work/pool/opencode2api-proxies.txt
-```
-
-启用后：
-
-- `POST /report` 接受原始 `status` / `headers` / `body` / `model` / `ttft_ms`
-- 池子用 `zenpool/contrib/opencode_policy.py` 分类
-- 该消费者得到自己的过滤后 proxyfile，其封禁不影响其他项目
-
-不启用时这是一个纯多租户池，没有 `/report` 兼容行为。
 
 ## 安全
 
 不要提交：
 
 - `订阅拉取地址.txt` / `subscriptions.txt`
-- `opencode2api.env`
 - `work/pool/feedback-token.txt`
 - `work/pool/gateway-password.txt`
 - 任何项目 key

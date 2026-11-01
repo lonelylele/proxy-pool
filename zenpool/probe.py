@@ -184,7 +184,7 @@ def summarize(report: ProbeReport) -> str:
         f"静态出口      : {len(report.static)} 个节点 / {len({r.exit_ip for r in report.static})} 个 IP",
         f"动态出口      : {len(report.dynamic)} 个节点",
         f"样本不足      : {sum(r.exit_mode is ExitMode.UNKNOWN for r in report.kept)} 个节点",
-        "说明          : 候选池仅通过网络探测，尚未验证 OpenCode 模型调用。",
+        "说明          : 候选池仅通过网络探测，尚未验证任何具体目标的业务调用。",
     ]
     if report.unrecognized:
         lines.append(
