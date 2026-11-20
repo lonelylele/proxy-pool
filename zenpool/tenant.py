@@ -734,6 +734,15 @@ class LeaseManager:
             raise LeaseError(503, "no_healthy_slot", "no globally healthy slot")
 
         slot_counts = self.tenants.slot_lease_counts()
+        # Lease counts per EXIT IP. Several slots can share one exit IP (e.g. WARP nodes
+        # behind the same Cloudflare anycast), and quota is per exit IP, so spreading by
+        # slot alone is not enough.
+        ip_counts: dict[str, int] = {}
+        port_ips = {m.port: (m.exit_ip or "") for m in members if m.port is not None}
+        for port, count in slot_counts.items():
+            ip = port_ips.get(port)
+            if ip:
+                ip_counts[ip] = ip_counts.get(ip, 0) + int(count)
         project_nodes = self.tenants.project_nodes(project.id)
         project_leases = self.tenants.project_lease_count(project.id)
         if project.max_leases > 0 and project_leases >= project.max_leases:
@@ -768,8 +777,15 @@ class LeaseManager:
                 continue
             latency = (state.last_latency_ms if state and state.last_latency_ms > 0
                        else member.delay_ms)
-            score = (0 if state and state.success_count > 0 else 1, latency,
-                     slot_counts.get(member.port, 0), member.delay_ms, member.port)
+            # Rank LOAD FIRST, quality second. Latency-first used to hand every lease of a
+            # project to whichever slot probed fastest (measured: 24 leases on one slot of
+            # 33, i.e. 24 "egress IPs" that were really one), because a slot may hold up to
+            # max_leases_per_slot leases. Leases should fan out over slots/exit IPs and only
+            # then prefer the proven/faster one.
+            score = (slot_counts.get(member.port, 0),
+                     ip_counts.get(member.exit_ip or "", 0) if member.exit_ip else 0,
+                     0 if state and state.success_count > 0 else 1,
+                     latency, member.delay_ms, member.port)
             candidates.append((score, member))
         if not candidates:
             if earliest > now:

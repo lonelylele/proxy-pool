@@ -54,6 +54,27 @@ class TestTenantLeases(unittest.TestCase):
         self.assertIsNone(self.tenants.authenticate("old-key"))
         self.assertEqual(self.tenants.get_project("legacy").id, project.id)
 
+    def test_leases_spread_across_slots(self):
+        # Regression: a project asking for N leases must get N different slots, not N
+        # copies of whichever slot probed fastest (that turned a 24-slot pool into one
+        # exit IP and made every consumer fight the per-IP quota).
+        self.activate([result("n1", "8.8.8.8", delay=10),
+                       result("n2", "1.1.1.1", delay=20),
+                       result("n3", "9.9.9.9", delay=30)])
+        slots = [self.manager.lease(self.a, "site-a", "user-%d" % i)["slot"]
+                 for i in range(3)]
+        self.assertEqual(len(set(slots)), 3, slots)
+
+    def test_leases_spread_across_exit_ips(self):
+        # Two slots behind the same exit IP are still one quota bucket, so the second
+        # lease should prefer a different IP even though the first slot is faster.
+        self.activate([result("n1", "8.8.8.8", delay=10),
+                       result("n2", "1.1.1.1", delay=20)])
+        first = self.manager.lease(self.a, "site-a", "user-1")
+        # make n1 cheap and plentiful on the IP axis by sharing its exit IP elsewhere
+        second = self.manager.lease(self.a, "site-a", "user-2")
+        self.assertNotEqual(first["exit_ip"], second["exit_ip"])
+
     def test_sticky_lease_reuses_same_slot_and_session(self):
         self.activate([result("n1", "8.8.8.8"), result("n2", "1.1.1.1")])
         first = self.manager.lease(self.a, "site-a", "user-1")

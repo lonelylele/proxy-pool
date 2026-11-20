@@ -35,6 +35,22 @@ python3 scripts/pool_admin.py create-project \
   --auto-rotate true
 ```
 
+## 选点策略（2026-11-20 修正）
+
+`_select()` 的排序键是 **先负载、后质量**：
+
+```
+(该 slot 已租数, 该出口 IP 已租数, 是否有成功记录, 延迟, 探测延迟, port)
+```
+
+即先把 lease 摊到不同 slot / 不同 `exit_ip` 上，同等负载下才比较快慢。
+
+历史 bug：早期版本把 `latency` 放在 `slot_lease_counts` 之前，谁探测最快就谁通吃，
+直到撞上 `max_leases_per_slot`。实测某项目要 24 个 lease，全部落在同一个 slot
+（33 个 slot 里），所谓「24 个出口 IP」其实只有 1 个 —— 对按 IP 计配额的上游
+（免费层、x402 预授权）等于把 24 路并发压成 1 路。回归测试：
+`tests/test_tenant.py::test_leases_spread_across_slots` / `..._exit_ips`。
+
 ## 租借
 
 ```http

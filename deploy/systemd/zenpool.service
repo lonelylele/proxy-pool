@@ -18,8 +18,7 @@ ExecStart=/opt/zenpool/.venv/bin/python /opt/zenpool/scripts/pool_service.py \
   --control-port 28082 \
   --concurrency 8 \
   --max-leases-per-slot 50 \
-  --health-interval 30 \
-  --project-refresh-seconds 5
+  --health-interval 30
 Restart=on-failure
 RestartSec=10
 TimeoutStopSec=30
