@@ -115,9 +115,14 @@ class PoolStore:
                          exit_mode=excluded.exit_mode, delay_ms=excluded.delay_ms,
                          samples_json=excluded.samples_json, last_seen=excluded.last_seen,
                          last_error='',
+                         -- Keep an existing ACTIVE slot active: reconcile() is what
+                         -- decides what actually runs. Demoting here used to leave the
+                         -- pool with zero active members whenever the listener reload
+                         -- that follows failed (measured 2026-11-21: active 40 -> 0).
                          state=CASE
                            WHEN members.state='degraded' AND members.ban_until>?
                            THEN members.state
+                           WHEN members.state='active' THEN 'active'
                            ELSE 'ready' END""",
                     (node.id, node.name, node.type, node.server, node.port,
                      json.dumps(node.params, ensure_ascii=False), node.source,
@@ -187,6 +192,35 @@ class PoolStore:
             for row in rows:
                 if row["node_id"] not in active_ids:
                     self._db.execute("UPDATE members SET slot_port=NULL WHERE node_id=?", (row["node_id"],))
+
+    def snapshot_states(self) -> dict[str, tuple[str, int | None]]:
+        """Capture every member's (state, port) so a failed refresh can be rolled back."""
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT node_id,state,slot_port FROM members"
+            ).fetchall()
+        return {row["node_id"]: (row["state"], row["slot_port"]) for row in rows}
+
+    def restore_states(self, snapshot: dict[str, tuple[str, int | None]]) -> None:
+        """Undo a failed refresh: put the captured states back.
+
+        Members that only exist because of the failed probe are retired rather than
+        deleted, so a later reconcile cannot promote nodes that never passed a probe.
+        """
+        with self._lock, self._db:
+            rows = self._db.execute("SELECT node_id FROM members").fetchall()
+            for row in rows:
+                if row["node_id"] not in snapshot:
+                    self._db.execute(
+                        "UPDATE members SET state='retired', slot_port=NULL "
+                        "WHERE node_id=? AND state!='retired'",
+                        (row["node_id"],),
+                    )
+            for node_id, (state, port) in snapshot.items():
+                self._db.execute(
+                    "UPDATE members SET state=?, slot_port=? WHERE node_id=?",
+                    (state, port, node_id),
+                )
 
     def set_states(self, active_ids: set[str]) -> None:
         with self._lock, self._db:

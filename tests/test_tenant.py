@@ -170,6 +170,23 @@ class TestTenantLeases(unittest.TestCase):
         status = self.manager.status(self.a, "site-a")
         self.assertEqual(status["targets"]["site-a"]["states"]["ok"], 1)
 
+    def test_health_monitor_reconciles_when_pool_is_empty(self):
+        """No active slot must trigger a recovery attempt, not a silent return.
+
+        2026-11-21: a failed refresh left 0 active slots; the monitor only probed active
+        members, so it never retried and the gateway stayed down until a restart.
+        """
+        manager = Mock()
+        manager.reconcile.return_value = {"active": 3}
+        monitor = HealthMonitor(self.pool, self.manager, manager, log=lambda _m: None)
+        monitor._tick()
+        manager.reconcile.assert_called_once_with(force=True)
+
+        # rate limiting: an immediate second tick must not hammer reconcile again
+        manager.reconcile.reset_mock()
+        monitor._tick()
+        manager.reconcile.assert_not_called()
+
     def test_health_monitor_revokes_all_projects_for_dead_slot(self):
         self.activate([result("n1", "8.8.8.8")])
         lease_a = self.manager.lease(self.a, "site-a", "user-a")

@@ -895,6 +895,7 @@ class HealthMonitor(threading.Thread):
         self._stop = threading.Event()
         self._strikes: dict[str, int] = {}
         self._tripped: set[str] = set()
+        self._last_empty_reconcile = 0.0
 
     def stop(self) -> None:
         self._stop.set()
@@ -931,6 +932,21 @@ class HealthMonitor(threading.Thread):
             if m.port is not None and m.state is SlotState.ACTIVE
         ]
         if not members:
+            # Nothing is active: the pool is down (a failed refresh, a broken reload).
+            # Idling here is what made the 2026-11-21 outage permanent - reconcile is
+            # only otherwise triggered by this monitor or by the daily refresh, and both
+            # need an active slot to start from. Stored READY members can be promoted,
+            # so try to recover instead of returning silently.
+            now = time.time()
+            if now - self._last_empty_reconcile >= self.interval:
+                self._last_empty_reconcile = now
+                try:
+                    result = self.manager.reconcile(force=True)
+                    self.log("pool had no active slot; reconcile recovered active=%s"
+                             % result.get("active"))
+                except Exception as exc:
+                    self.log("empty-pool reconcile failed: %s: %s"
+                             % (type(exc).__name__, exc))
             return
         with ThreadPoolExecutor(max_workers=self.workers) as executor:
             results = list(executor.map(lambda m: (m, self._probe(m.port)), members))

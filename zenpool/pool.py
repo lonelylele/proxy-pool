@@ -21,6 +21,7 @@ class PoolSettings:
     external_controller: str = "127.0.0.1:19094"
     inbound_auth: str = ""
     reload_debounce: float = 2.0
+    slot_ready_timeout: float = 30.0   # how long the slot listeners may take to bind
 
 
 class PoolManager:
@@ -38,10 +39,31 @@ class PoolManager:
         self._last_reconcile = 0.0
 
     def accept_probe(self, results: list[ProbeResult]) -> dict:
+        """Adopt a probe result, or roll the pool back to its previous state.
+
+        `sync_candidates()` already rewrites the member table before any listener is
+        touched, so a failure further down (mihomo reload, ports not binding) used to
+        leave the pool with zero active slots - and nothing retried, because the health
+        monitor only probes active ones. Measured 2026-11-21: one failed refresh took
+        active 40 -> 0 and the gateway answered 503 for 90 minutes until a restart.
+        """
         if not results:
             raise ValueError("refusing an empty probe result; existing pool remains active")
+        snapshot = self.store.snapshot_states()
         self.store.sync_candidates(results)
-        return self.reconcile()
+        try:
+            return self.reconcile(force=True)
+        except Exception as exc:
+            self.log("reconcile failed after probe (%s: %s); rolling back to the previous "
+                     "%d members" % (type(exc).__name__, exc, len(snapshot)))
+            self.store.restore_states(snapshot)
+            try:
+                restored = self.reconcile(force=True)
+                self.log("rollback restored the pool: active=%s" % restored.get("active"))
+            except Exception as rollback_exc:
+                self.log("rollback reconcile also failed (%s: %s); pool needs attention"
+                         % (type(rollback_exc).__name__, rollback_exc))
+            raise
 
     def reconcile(self, *, force: bool = False) -> dict:
         with self._lock:
@@ -84,8 +106,13 @@ class PoolManager:
                     elapsed_ms = 0.0
                 else:
                     elapsed_ms = self.mihomo.apply(config)
-                if not wait_ports([ln.port for ln in listeners], timeout=12):
-                    raise RuntimeError("not all slot listeners became ready")
+                if not wait_ports([ln.port for ln in listeners],
+                                  timeout=self.settings.slot_ready_timeout):
+                    missing = [ln.port for ln in listeners if not port_open(ln.port)]
+                    raise RuntimeError(
+                        "not all slot listeners became ready within %.0fs (missing: %s)"
+                        % (self.settings.slot_ready_timeout,
+                           ", ".join(str(p) for p in missing[:10]) or "unknown"))
                 self._verify_bindings(candidates, ports)
                 temp_proxy.replace(self.proxy_file)
             except Exception:

@@ -265,6 +265,8 @@ def main() -> int:
     parser.add_argument("--proxy-password", default="")
     parser.add_argument("--refresh-hours", default="9,15")
     parser.add_argument("--max-leases-per-slot", type=int, default=50)
+    parser.add_argument("--slot-ready-timeout", type=float, default=30.0,
+                        help="seconds the slot listeners may take to bind after a reload")
     parser.add_argument("--health-interval", type=float, default=30.0)
     parser.add_argument("--health-failures", type=int, default=3)
     parser.add_argument("--health-timeout", type=float, default=8.0)
@@ -287,7 +289,8 @@ def main() -> int:
         MihomoProcess(Path(args.mihomo), state / "mihomo-pool", "http://127.0.0.1:19094"),
         base_proxy_file,
         settings=PoolSettings(external_controller="127.0.0.1:19094",
-                              gateway_port=args.proxy_port, gateway_password=gateway_password),
+                              gateway_port=args.proxy_port, gateway_password=gateway_password,
+                              slot_ready_timeout=max(5.0, args.slot_ready_timeout)),
     )
     probe_core = MihomoProcess(Path(args.mihomo), state / "mihomo-probe", "http://127.0.0.1:19095")
     ip_client = ExitIPClient(quota=IpApiQuota(rate_per_min=40))

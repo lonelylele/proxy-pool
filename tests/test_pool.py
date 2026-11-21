@@ -6,7 +6,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -101,6 +101,45 @@ class TestPoolManager(unittest.TestCase):
         self._port_patch.stop()
         self.store.close()
         self.temp.cleanup()
+
+    def test_sync_candidates_does_not_demote_active(self):
+        """A refresh must not clear ACTIVE before the listeners are known to work."""
+        from zenpool.store import PoolStore  # local import keeps the test self-contained
+        items = [result("a", "8.8.8.8"), result("b", "1.1.1.1")]
+        self.manager.accept_probe(items)
+        active = {m.node.id for m in self.store.list_members() if m.state is SlotState.ACTIVE}
+        self.assertEqual(active, {"id-a", "id-b"})
+
+        # a second probe where one node is missing must not demote the survivor
+        self.store.sync_candidates([result("a", "8.8.8.8")])
+        states = {m.node.id: m.state for m in self.store.list_members(include_banned=False)}
+        self.assertIs(states["id-a"], SlotState.ACTIVE)
+        self.assertIs(states["id-b"], SlotState.RETIRED)
+
+    def test_failed_reconcile_rolls_back_to_previous_pool(self):
+        """2026-11-21: a bind failure left 0 active slots and the pool never recovered."""
+        items = [result("a", "8.8.8.8"), result("b", "1.1.1.1")]
+        self.manager.accept_probe(items)
+        before = {m.node.id: m.state for m in self.store.list_members(include_banned=False)}
+
+        # next probe brings a different node set, and the listener reload fails
+        with patch("zenpool.pool.wait_ports", return_value=False):
+            with self.assertRaises(RuntimeError):
+                self.manager.accept_probe([result("c", "9.9.9.9")])
+
+        after = {m.node.id: m.state for m in self.store.list_members(include_banned=False)}
+        active = {node_id for node_id, state in after.items() if state is SlotState.ACTIVE}
+        self.assertEqual(active, {"id-a", "id-b"}, "previous pool must stay active")
+        self.assertEqual(before["id-a"], after["id-a"])
+        # the node that only existed in the failed probe must not become a candidate
+        self.assertIs(after["id-c"], SlotState.RETIRED)
+
+    def test_reconcile_error_names_the_ports_that_did_not_bind(self):
+        self.manager.accept_probe([result("a", "8.8.8.8")])
+        with patch("zenpool.pool.wait_ports", return_value=False),                 patch("zenpool.pool.port_open", return_value=False):
+            with self.assertRaises(RuntimeError) as caught:
+                self.manager.reconcile(force=True)
+        self.assertIn("missing:", str(caught.exception))
 
     def test_reconcile_writes_proxy_entries_and_binds_listeners(self):
         items = [result("a", "8.8.8.8"), result("b", "1.1.1.1")]

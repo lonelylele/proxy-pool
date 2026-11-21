@@ -77,3 +77,37 @@ cp bin/opencode2api bin/opencode2api.bak-$ts
 - 外部项目优先走 SSH 隧道或 WireGuard；Caddy 只作为 API 入口示例
 - 不要直接公网暴露 HTTP CONNECT 代理
 
+## 刷新失败必须能把池子留住（2026-11-21 事故）
+
+现象：某天 09:01 订阅刷新失败，日志只有一句 `refresh failed; keeping existing pool`，
+但网关随即对所有请求返回 `503 No active proxy slots`，`/status` 变成 `active=0`
+（40 -> 0），必须人工 `systemctl restart zenpool` 才恢复。
+
+根因是三处叠加：
+
+1. `PoolStore.sync_candidates()` 在启动任何 listener **之前**就落库，而且 upsert 的
+   `CASE` 只保留 `degraded`，原来的 `active` 一律被打回 `ready` —— 此刻 active 已经是 0。
+2. `PoolManager.reconcile()` 随后重载 mihomo，`wait_ports(timeout=12)` 没等到全部
+   listener 起来就抛异常，于是 `set_states(active_ids)` 永远执行不到，也没回滚。
+3. `HealthMonitor._tick()` 开头就是「没有 active 成员就 return」，而 `reconcile()` 的
+   另一个触发点是每日刷新。0 active 意味着**再也没有任何重试**。
+
+现在：
+
+- `sync_candidates()` 保留既有 `active`（只由 `reconcile()` 决定谁真正在跑）；
+- `accept_probe()` 先快照 `(state, slot_port)`，失败时 `restore_states()` 回滚并用旧集合
+  重跑一次 `reconcile(force=True)`，只存在于失败探针里的节点被标 `retired`；
+- `reconcile()` 的超时改为可配（`--slot-ready-timeout`，默认 30s），报错点名没起来的端口；
+- `HealthMonitor` 在 active=0 时会主动 `reconcile(force=True)` 尝试自愈（每 interval 最多一次）。
+
+验证方式（不需要重启）：
+
+```bash
+python3 - <<'EOF'
+import sqlite3
+db = sqlite3.connect("/opt/zenpool/work/pool/pool.sqlite3")
+db.execute("update members set state='ready' where state='active'"); db.commit()
+EOF
+sleep 40 && curl -s http://127.0.0.1:28082/status | python3 -c 'import json,sys;print(json.load(sys.stdin)["active"])'
+# 日志应出现：pool had no active slot; reconcile recovered active=40
+```
