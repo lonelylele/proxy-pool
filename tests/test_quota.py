@@ -102,6 +102,16 @@ class TestIpApiQuota(unittest.TestCase):
         quota.observe({"x-rl": "0", "x-ttl": "12"})
         self.assertAlmostEqual(quota.blocked_for(), 12.0, places=3)
 
+    def test_observe_zero_remaining_without_ttl_syncs_refill_clock(self):
+        clock = FakeClock()
+        quota = IpApiQuota(rate_per_min=40, clock=clock)
+        self.assertEqual(quota.acquire(), 0.0)
+        # Time passes while request is in flight; server then reports X-Rl: 0 without X-Ttl.
+        clock.advance(5.0)
+        quota.observe({"X-Rl": "0"})
+        # Next acquire must wait instead of getting refilled from stale _last.
+        self.assertGreater(quota.acquire(), 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

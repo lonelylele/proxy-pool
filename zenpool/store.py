@@ -31,6 +31,16 @@ class StoredMember:
     last_seen: float
 
 
+@dataclass(frozen=True)
+class ActiveSlot:
+    """Lightweight read-only view of an active slot for the proxy hot path."""
+
+    node_id: str
+    port: int
+    delay_ms: int
+    ban_until: float
+
+
 class PoolStore:
     """Transactional store. Keep subscription credentials local to the DB."""
 
@@ -43,6 +53,8 @@ class PoolStore:
         self._db.execute("PRAGMA journal_mode=WAL")
         self._db.execute("PRAGMA foreign_keys=ON")
         self._create_schema()
+        self._active_cache: list[ActiveSlot] | None = None
+        self._active_cache_ver: int = -1
 
     def _create_schema(self) -> None:
         self._db.executescript(
@@ -140,8 +152,10 @@ class PoolStore:
             members: list[StoredMember] = []
             for row in rows:
                 state = SlotState(row["state"])
-                if state is SlotState.DEGRADED and row["ban_until"] <= now:
+                ban_until = row["ban_until"]
+                if state is SlotState.DEGRADED and ban_until <= now:
                     state = SlotState.READY
+                    ban_until = 0.0
                     self._db.execute(
                         "UPDATE members SET state='ready', ban_until=0, last_error='' "
                         "WHERE node_id=?",
@@ -158,7 +172,7 @@ class PoolStore:
                     node=node, exit_ip=row["exit_ip"],
                     exit_mode=ExitMode(row["exit_mode"]), delay_ms=row["delay_ms"],
                     samples=tuple(json.loads(row["samples_json"])), state=state,
-                    ban_until=row["ban_until"], ban_reason=row["ban_reason"],
+                    ban_until=ban_until, ban_reason=row["ban_reason"],
                     port=row["slot_port"], last_seen=row["last_seen"],
                 ))
             return members
@@ -209,6 +223,9 @@ class PoolStore:
         """
         with self._lock, self._db:
             rows = self._db.execute("SELECT node_id FROM members").fetchall()
+            # Clear slot_port first inside this transaction so restoring swapped or
+            # reassigned ports cannot collide with the UNIQUE constraint on slot_port.
+            self._db.execute("UPDATE members SET slot_port=NULL WHERE slot_port IS NOT NULL")
             for row in rows:
                 if row["node_id"] not in snapshot:
                     self._db.execute(
@@ -238,12 +255,44 @@ class PoolStore:
                 [(node_id,) for node_id in active_ids],
             )
 
+    def active_slots(self) -> list[ActiveSlot]:
+        """Fast in-memory cached snapshot of ACTIVE slots (zero SQL when unchanged).
+
+        Uses `Connection.total_changes` so any write — even direct SQL on `_db` —
+        invalidates the snapshot immediately without scanning `params_json`.
+        """
+        with self._lock:
+            ver = self._db.total_changes
+            if self._active_cache is not None and self._active_cache_ver == ver:
+                return self._active_cache
+            rows = self._db.execute(
+                "SELECT node_id, slot_port, delay_ms, ban_until FROM members "
+                "WHERE state='active' AND slot_port IS NOT NULL ORDER BY delay_ms ASC"
+            ).fetchall()
+            slots = [
+                ActiveSlot(
+                    node_id=row["node_id"],
+                    port=int(row["slot_port"]),
+                    delay_ms=int(row["delay_ms"]),
+                    ban_until=float(row["ban_until"]),
+                )
+                for row in rows
+            ]
+            self._active_cache = slots
+            self._active_cache_ver = ver
+            return slots
+
     def short_cool(self, node_id: str, *, until: float, reason: str,
                    status: int = 0, signal: str = "s4") -> None:
-        """Global health cooldown: drop the slot until it recovers or is replaced."""
+        """Global health cooldown: drop the slot until it recovers or is replaced.
+
+        Penalizes `delay_ms` while cooled so a revived unverified node will not
+        immediately displace healthy active slots before passing the next real probe.
+        """
         with self._lock, self._db:
             self._db.execute(
-                "UPDATE members SET state='degraded',ban_until=?,last_error=? "
+                "UPDATE members SET state='degraded',ban_until=?,last_error=?,"
+                "delay_ms=CASE WHEN delay_ms<5000 THEN delay_ms+5000 ELSE delay_ms END "
                 "WHERE node_id=?",
                 (until, reason, node_id),
             )
@@ -251,6 +300,13 @@ class PoolStore:
                 "INSERT INTO events(at,node_id,signal,action,reason,status) VALUES(?,?,?,?,?,?)",
                 (time.time(), node_id, signal, "short_cool", reason, status),
             )
+
+    def prune_events(self, *, retention_seconds: float = 7 * 86400) -> int:
+        """Delete old event log rows so the SQLite DB does not grow unbounded."""
+        cutoff = time.time() - max(60.0, retention_seconds)
+        with self._lock, self._db:
+            cur = self._db.execute("DELETE FROM events WHERE at<?", (cutoff,))
+            return int(cur.rowcount)
 
     def event(self, node_id: str, exit_ip: str, signal: str, action: str,
               reason: str, status: int) -> None:

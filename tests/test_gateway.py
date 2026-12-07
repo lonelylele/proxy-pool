@@ -108,6 +108,218 @@ class TestForwardProxy(unittest.TestCase):
         self.assertNotIn(b"Proxy-Authorization", self.slot_request)
         client.close()
 
+    def test_rate_limited_429_does_not_underflow_inflight(self):
+        proxy = ForwardProxy(
+            self.store,
+            GatewaySettings(port=0, connect_timeout=1, max_qps_per_slot=1.0, queue_timeout=0.05),
+            log=lambda _: None,
+        )
+        proxy.start()
+        port = proxy._server.getsockname()[1]
+        try:
+            # First connection consumes the single token and stays open.
+            c1 = socket.create_connection(("127.0.0.1", port), timeout=2)
+            c1.sendall(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+            resp1 = b""
+            while b"\r\n\r\n" not in resp1:
+                resp1 += c1.recv(1024)
+            self.assertIn(b"200 Connection established", resp1)
+
+            # Second connection hits 429 rate limit; _inflight must stay 1, not drop to 0.
+            c2 = socket.create_connection(("127.0.0.1", port), timeout=2)
+            c2.sendall(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+            resp2 = c2.recv(2048)
+            self.assertIn(b"429 Slot rate limit", resp2)
+            c2.close()
+            time.sleep(0.05)
+            self.assertEqual(proxy._inflight.get(self.slot_port, 0), 1)
+            c1.close()
+        finally:
+            proxy.stop()
+
+    def test_tunnel_error_after_connect_200_does_not_inject_502(self):
+        # Set up a custom fake upstream that sends 200, then resets abruptly.
+        srv = socket.socket()
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(4)
+        srv_port = srv.getsockname()[1]
+        with self.store._db:
+            self.store._db.execute("UPDATE members SET slot_port=?", (srv_port,))
+
+        def bad_upstream():
+            conn, _ = srv.accept()
+            conn.recv(4096)
+            conn.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
+            time.sleep(0.05)
+            # Trigger RST / abrupt close during tunnel.
+            conn.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, b"\x01\x00\x00\x00\x00\x00\x00\x00")
+            conn.close()
+
+        t = threading.Thread(target=bad_upstream, daemon=True)
+        t.start()
+        try:
+            client = socket.create_connection(("127.0.0.1", self.proxy.settings.port), timeout=2)
+            client.settimeout(2)
+            client.sendall(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+            chunks = bytearray()
+            while True:
+                try:
+                    data = client.recv(1024)
+                except OSError:
+                    break
+                if not data:
+                    break
+                chunks.extend(data)
+            self.assertIn(b"200 Connection established", chunks)
+            self.assertNotIn(b"502 Proxy connection failed", chunks)
+            client.close()
+        finally:
+            srv.close()
+
+    def test_plain_http_forces_connection_close_and_strips_auth(self):
+        srv = socket.socket()
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(4)
+        srv_port = srv.getsockname()[1]
+        with self.store._db:
+            self.store._db.execute("UPDATE members SET slot_port=?", (srv_port,))
+        received = bytearray()
+
+        def http_upstream():
+            conn, _ = srv.accept()
+            received.extend(conn.recv(4096))
+            conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+            conn.close()
+
+        t = threading.Thread(target=http_upstream, daemon=True)
+        t.start()
+        try:
+            client = socket.create_connection(("127.0.0.1", self.proxy.settings.port), timeout=2)
+            auth = base64.b64encode(b"u:p").decode()
+            client.sendall((
+                "GET http://example.com/ HTTP/1.1\r\n"
+                "Host: example.com\r\n"
+                "Connection: keep-alive\r\n"
+                f"Proxy-Authorization: Basic {auth}\r\n\r\n"
+            ).encode())
+            resp = client.recv(2048)
+            self.assertIn(b"200 OK", resp)
+            t.join(timeout=2)
+            self.assertNotIn(b"Proxy-Authorization", received)
+            self.assertNotIn(b"keep-alive", received.lower())
+            self.assertIn(b"Connection: close", received)
+            client.close()
+        finally:
+            srv.close()
+
+    def test_lease_id_auth_and_require_lease_mode(self):
+        leases = {"ls_valid": (self.slot_port, "node-1")}
+        proxy = ForwardProxy(
+            self.store,
+            GatewaySettings(port=0, username="*", password="pw",
+                            require_lease=True, connect_timeout=1),
+            log=lambda _: None,
+            lease_resolver=lambda lid: leases.get(lid),
+        )
+        proxy.start()
+        port = proxy._server.getsockname()[1]
+        try:
+            # Direct slot-<port> auth is rejected when require_lease=True.
+            slot_auth = base64.b64encode(f"slot-{self.slot_port}:pw".encode()).decode()
+            c_slot = socket.create_connection(("127.0.0.1", port), timeout=2)
+            c_slot.sendall((
+                "CONNECT example.com:443 HTTP/1.1\r\n"
+                f"Proxy-Authorization: Basic {slot_auth}\r\n\r\n"
+            ).encode())
+            self.assertIn(b"407 Proxy Authentication Required", c_slot.recv(2048))
+            c_slot.close()
+
+            # Revoked / unknown lease id is rejected with 407.
+            bad_auth = base64.b64encode(b"ls_revoked:pw").decode()
+            c_bad = socket.create_connection(("127.0.0.1", port), timeout=2)
+            c_bad.sendall((
+                "CONNECT example.com:443 HTTP/1.1\r\n"
+                f"Proxy-Authorization: Basic {bad_auth}\r\n\r\n"
+            ).encode())
+            self.assertIn(b"407 Proxy Authentication Required", c_bad.recv(2048))
+            c_bad.close()
+
+            # Valid lease id routes to the bound slot.
+            ok_auth = base64.b64encode(b"ls_valid:pw").decode()
+            c_ok = socket.create_connection(("127.0.0.1", port), timeout=2)
+            c_ok.sendall((
+                "CONNECT example.com:443 HTTP/1.1\r\n"
+                f"Proxy-Authorization: Basic {ok_auth}\r\n\r\n"
+            ).encode())
+            resp = b""
+            while b"\r\n\r\n" not in resp:
+                resp += c_ok.recv(1024)
+            self.assertIn(b"200 Connection established", resp)
+            c_ok.close()
+
+            metrics = proxy.metrics()
+            self.assertEqual(metrics["rejected_407"], 2)
+            self.assertEqual(metrics["total_connect"], 1)
+        finally:
+            proxy.stop()
+
+    def test_direct_project_key_mode_zero_api_proxy(self):
+        from zenpool.tenant import LeaseManager, TenantStore
+
+        tenants = TenantStore(Path(self.temp.name) / "tenants.sqlite3")
+        project, key = tenants.create_project("demo", max_slots=1, max_leases=1)
+        tenants.create_target(project.id, "site-a")
+        leases = LeaseManager(tenants, self.store, gateway_port=28080, gateway_password="gw-pw")
+        proxy = ForwardProxy(
+            self.store,
+            GatewaySettings(port=0, username="*", password="gw-pw",
+                            require_lease=True, connect_timeout=1),
+            log=lambda _: None,
+            lease_resolver=leases.resolve_lease,
+            direct_auth=leases.resolve_direct_auth,
+        )
+        proxy.start()
+        port = proxy._server.getsockname()[1]
+        try:
+            # Single-target project: username can be just "<session>" with password=PROJECT_KEY.
+            auth_ok = base64.b64encode(f"user-1:{key}".encode()).decode()
+            c1 = socket.create_connection(("127.0.0.1", port), timeout=2)
+            c1.sendall((
+                "CONNECT example.com:443 HTTP/1.1\r\n"
+                f"Proxy-Authorization: Basic {auth_ok}\r\n\r\n"
+            ).encode())
+            resp1 = b""
+            while b"\r\n\r\n" not in resp1:
+                resp1 += c1.recv(1024)
+            self.assertIn(b"200 Connection established", resp1)
+            c1.close()
+
+            # A real sticky lease was created automatically in tenants.sqlite3.
+            self.assertEqual(tenants.project_lease_count(project.id), 1)
+
+            # Second session hits max_leases=1 -> returns 429 cleanly.
+            auth_limit = base64.b64encode(f"site-a~user-2:{key}".encode()).decode()
+            c2 = socket.create_connection(("127.0.0.1", port), timeout=2)
+            c2.sendall((
+                "CONNECT example.com:443 HTTP/1.1\r\n"
+                f"Proxy-Authorization: Basic {auth_limit}\r\n\r\n"
+            ).encode())
+            self.assertIn(b"429 ", c2.recv(2048))
+            c2.close()
+
+            # Invalid project key returns 407.
+            auth_bad = base64.b64encode(b"site-a~user-1:wrong-key").decode()
+            c3 = socket.create_connection(("127.0.0.1", port), timeout=2)
+            c3.sendall((
+                "CONNECT example.com:443 HTTP/1.1\r\n"
+                f"Proxy-Authorization: Basic {auth_bad}\r\n\r\n"
+            ).encode())
+            self.assertIn(b"407 Proxy Authentication Required", c3.recv(2048))
+            c3.close()
+        finally:
+            proxy.stop()
+            tenants.close()
+
 
 if __name__ == "__main__":
     unittest.main()

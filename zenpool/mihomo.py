@@ -12,6 +12,7 @@ from __future__ import annotations
 import shutil
 import socket
 import subprocess
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -107,6 +108,8 @@ class MihomoProcess:
     _config: Path = field(init=False, repr=False)
     _prev: Path = field(init=False, repr=False)
     _logfile: object = field(default=None, init=False, repr=False)
+    _default_session: requests.Session = field(init=False, repr=False)
+    _thread_local: threading.local = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
         self.binary = Path(self.binary).resolve()
@@ -116,6 +119,22 @@ class MihomoProcess:
         self._prev = self.workdir / "config.prev.yaml"
         self.session = requests.Session()
         self.session.trust_env = False  # 不继承系统代理
+        self._default_session = self.session
+        self._thread_local = threading.local()
+
+    def _http(self) -> requests.Session:
+        """返回线程隔离的 Session；若调用方/测试替换了 self.session 则直接使用。"""
+        if self.session is not self._default_session:
+            return self.session
+        sess = getattr(self._thread_local, "session", None)
+        if sess is None:
+            sess = requests.Session()
+            sess.trust_env = False
+            self._thread_local.session = sess
+        return sess
+
+    def is_running(self) -> bool:
+        return self._proc is not None and self._proc.poll() is None
 
     # -- 配置 ------------------------------------------------------------
 
@@ -130,20 +149,26 @@ class MihomoProcess:
     # -- 生命周期 --------------------------------------------------------
 
     def start(self, config: dict | None = None) -> None:
-        if self._proc is not None:
+        if self.is_running():
             raise MihomoError("mihomo 已在运行")
+        if self._proc is not None:
+            self.stop()
         if not self.binary.exists():
             raise MihomoError(f"找不到 mihomo 可执行文件: {self.binary}")
         if config is not None:
             self.write_config(config)
 
         self._logfile = (self.workdir / "mihomo.log").open("w", encoding="utf-8", errors="replace")
-        self._proc = subprocess.Popen(
-            [str(self.binary), "-d", str(self.workdir), "-f", str(self._config)],
-            stdout=self._logfile,
-            stderr=subprocess.STDOUT,
-        )
-        self.wait_api()
+        try:
+            self._proc = subprocess.Popen(
+                [str(self.binary), "-d", str(self.workdir), "-f", str(self._config)],
+                stdout=self._logfile,
+                stderr=subprocess.STDOUT,
+            )
+            self.wait_api()
+        except Exception:
+            self.stop()
+            raise
 
     def wait_api(self, timeout: float = 25.0) -> None:
         end = time.time() + timeout
@@ -151,7 +176,7 @@ class MihomoProcess:
             if self._proc is not None and self._proc.poll() is not None:
                 raise MihomoError(f"mihomo 启动即退出，日志: {self.log_tail()}")
             try:
-                if self.session.get(f"{self.api_base}/version", timeout=1).ok:
+                if self._http().get(f"{self.api_base}/version", timeout=1).ok:
                     return
             except requests.RequestException:
                 pass
@@ -162,7 +187,7 @@ class MihomoProcess:
         """热重载当前配置文件，返回耗时 ms。失败自动回滚。"""
         started = time.time()
         try:
-            resp = self.session.put(
+            resp = self._http().put(
                 f"{self.api_base}/configs",
                 params={"force": "true"},
                 json={"path": str(self._config)},
@@ -190,7 +215,7 @@ class MihomoProcess:
             return
         shutil.copy2(self._prev, self._config)
         try:
-            self.session.put(
+            self._http().put(
                 f"{self.api_base}/configs",
                 params={"force": "true"},
                 json={"path": str(self._config)},
@@ -200,15 +225,15 @@ class MihomoProcess:
             pass
 
     def stop(self) -> None:
-        if self._proc is None:
-            return
-        self._proc.terminate()
-        try:
-            self._proc.wait(timeout=8)
-        except subprocess.TimeoutExpired:
-            self._proc.kill()
-            self._proc.wait(timeout=8)
-        self._proc = None
+        if self._proc is not None:
+            if self._proc.poll() is None:
+                self._proc.terminate()
+                try:
+                    self._proc.wait(timeout=8)
+                except subprocess.TimeoutExpired:
+                    self._proc.kill()
+                    self._proc.wait(timeout=8)
+            self._proc = None
         if self._logfile is not None:
             try:
                 self._logfile.close()  # type: ignore[union-attr]
@@ -248,7 +273,7 @@ class MihomoProcess:
         if expected:
             params["expected"] = expected
         try:
-            resp = self.session.get(
+            resp = self._http().get(
                 f"{self.api_base}/proxies/{name}/delay",
                 params=params,
                 timeout=(timeout_ms / 1000.0) + 6,
@@ -265,7 +290,7 @@ class MihomoProcess:
         return int(value) if isinstance(value, (int, float)) and value > 0 else 0
 
     def proxies(self) -> dict:
-        resp = self.session.get(f"{self.api_base}/proxies", timeout=10)
+        resp = self._http().get(f"{self.api_base}/proxies", timeout=10)
         resp.raise_for_status()
         return resp.json()
 

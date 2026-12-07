@@ -12,7 +12,13 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from scripts.pool_service import ControlServer, make_handler, next_refresh  # noqa: E402
+from scripts.pool_service import (  # noqa: E402
+    ControlServer,
+    load_subscription_urls,
+    make_handler,
+    next_refresh,
+    refresh,
+)
 from tests.test_pool import result  # noqa: E402
 from zenpool.mihomo import MihomoProcess
 from zenpool.pool import PoolManager, PoolSettings
@@ -109,6 +115,75 @@ class TestControlAPI(unittest.TestCase):
         status, body = self.request("GET", "/v1/status?target=site-a", token=self.key)
         self.assertEqual(status, 200)
         self.assertEqual(body["leases"], 1)
+
+    def test_status_url_decodes_target_query(self):
+        status, body = self.request("GET", "/v1/status?target=site%2Da", token=self.key)
+        self.assertEqual(status, 200)
+        self.assertIn("site-a", body["targets"])
+
+    def test_metrics_endpoint_and_status_with_gateway(self):
+        fake_gateway = Mock()
+        fake_gateway.metrics.return_value = {
+            "active_tunnels": 3,
+            "total_connections": 10,
+            "total_connect": 8,
+            "total_http": 2,
+            "rejected_407": 1,
+            "rejected_429": 0,
+            "rejected_503": 0,
+            "errors_502": 0,
+            "inflight_by_slot": {"31000": 3},
+        }
+        server = ControlServer(
+            ("127.0.0.1", 0),
+            make_handler(self.manager, self.leases, fake_gateway),
+        )
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        port = server.server_address[1]
+        try:
+            conn = HTTPConnection("127.0.0.1", port, timeout=3)
+            conn.request("GET", "/status")
+            resp = conn.getresponse()
+            body = json.loads(resp.read())
+            self.assertEqual(resp.status, 200)
+            self.assertEqual(body["gateway"]["active_tunnels"], 3)
+
+            conn.request("GET", "/metrics")
+            mresp = conn.getresponse()
+            text = mresp.read().decode("utf-8")
+            self.assertEqual(mresp.status, 200)
+            self.assertIn("zenpool_slots_active 2", text)
+            self.assertIn("zenpool_gateway_active_tunnels 3", text)
+            self.assertIn('zenpool_gateway_rejected_total{code="407"} 1', text)
+            conn.close()
+        finally:
+            server.shutdown()
+            server.server_close()
+
+
+class TestSubscriptionAndRefresh(unittest.TestCase):
+    def test_load_subscription_urls_strips_bom_and_comments(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "subs.txt"
+            path.write_text(
+                "\ufeffhttps://sub1.example/a\n# hash comment\n// slash comment\n  https://sub2.example/b  \n",
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                load_subscription_urls(path),
+                ["https://sub1.example/a", "https://sub2.example/b"],
+            )
+
+    def test_refresh_stops_probe_core_when_start_fails(self):
+        probe_core = Mock()
+        probe_core.start.side_effect = RuntimeError("boom")
+        args = Mock(target="https://www.gstatic.com/generate_204", stage1_rounds=1,
+                    min_pass_rate=1.0, concurrency=1, samples=1, skip_geo=True)
+        with patch("scripts.pool_service.fetch_nodes", return_value=[result("a", "8.8.8.8").node]):
+            with self.assertRaises(RuntimeError):
+                refresh(Mock(), probe_core, Mock(), Path("dummy.txt"), args)
+        probe_core.stop.assert_called_once()
 
 if __name__ == "__main__":
     unittest.main()

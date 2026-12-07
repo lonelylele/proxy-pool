@@ -51,6 +51,39 @@ python3 scripts/pool_admin.py create-project \
 （免费层、x402 预授权）等于把 24 路并发压成 1 路。回归测试：
 `tests/test_tenant.py::test_leases_spread_across_slots` / `..._exit_ips`。
 
+## 快速接入方式
+
+### 方式一：免 API 直连（零代码，适合 curl / 爬虫 / Playwright / 任意 `HTTP_PROXY` 工具）
+
+直接把**项目自己的 `PROJECT_KEY`** 作为代理密码、用户名写成 `<target>~<session>`（项目只有一个 target 时可直接写 `<session>`）：
+
+```bash
+export HTTP_PROXY="http://site-a~user-123:${PROJECT_KEY}@127.0.0.1:28080"
+export HTTPS_PROXY="$HTTP_PROXY"
+curl -sS https://api.ipify.org
+```
+
+网关自动校验 `PROJECT_KEY`、按 `(project, target, session)` 分配或复用粘性 slot（走内存缓存、完整受 `max_slots`/`max_leases`/项目封禁约束，无需调用 `/v1/lease`）。
+
+跨机 / Docker / WireGuard 部署时，启动 `pool_service.py` 可指定 `--proxy-host <bind_ip> --proxy-public-host <advertised_ip>`，控制面返回的 `proxy`/`lease_proxy` 会自动使用该地址而非硬编码 `127.0.0.1`。
+
+### 方式二：Python SDK（需要精确回报 `ok`/`ban`/`quota` 与轮换时推荐）
+
+```python
+import requests
+from zenpool.client import ZenPoolClient
+
+with ZenPoolClient("http://127.0.0.1:28082", project_key=PROJECT_KEY, target="site-a") as pool:
+    lease = pool.get("user-123")          # 自动复用与提前续期
+    resp = requests.get("https://target.example", proxies=lease.proxies, timeout=15)
+    if resp.status_code == 403:
+        pool.report(lease, "ban", reason="ip_abuse")  # 自动更新本地缓存为新 slot
+    else:
+        pool.report(lease, "ok")
+```
+
+### 方式三：原始 HTTP API
+
 ## 租借
 
 ```http

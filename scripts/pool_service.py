@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -30,31 +30,41 @@ from zenpool.probe import ProbeSettings, Prober
 from zenpool.quota import IpApiQuota
 from zenpool.store import PoolStore
 from zenpool.tenant import HealthMonitor, LeaseError, LeaseManager, TenantStore
-from zenpool.subparse import UnsupportedSubscription, assign_unique_names, dedupe_nodes, parse_subscription
+from zenpool.subparse import (
+    UnsupportedSubscription,
+    assign_unique_names,
+    dedupe_nodes,
+    parse_subscription,
+    strip_comment_prefix,
+)
 
 
 def load_subscription_urls(path: Path) -> list[str]:
-    return [line.strip() for line in path.read_text(encoding="utf-8").splitlines()
-            if line.strip() and not line.lstrip().startswith("#")]
+    urls: list[str] = []
+    for line in path.read_text(encoding="utf-8-sig").splitlines():
+        cleaned = strip_comment_prefix(line)
+        if cleaned:
+            urls.append(cleaned)
+    return urls
 
 
 def fetch_nodes(path: Path, timeout: float = 30) -> list:
-    session = requests.Session()
-    session.trust_env = False
     all_nodes = []
     urls = load_subscription_urls(path)
     if not urls:
         raise RuntimeError("subscription URL list is empty")
-    for index, url in enumerate(urls, 1):
-        try:
-            response = session.get(url, timeout=timeout,
-                                   headers={"User-Agent": "clash.meta/1.19.32"})
-            response.raise_for_status()
-            nodes = parse_subscription(response.text, source=f"subscription-{index}")
-            print(f"subscription {index}: {len(nodes)} nodes")
-            all_nodes.extend(nodes)
-        except (requests.RequestException, UnsupportedSubscription) as exc:
-            print(f"subscription {index} failed: {type(exc).__name__}: {exc}")
+    with requests.Session() as session:
+        session.trust_env = False
+        for index, url in enumerate(urls, 1):
+            try:
+                response = session.get(url, timeout=timeout,
+                                       headers={"User-Agent": "clash.meta/1.19.32"})
+                response.raise_for_status()
+                nodes = parse_subscription(response.text, source=f"subscription-{index}")
+                print(f"subscription {index}: {len(nodes)} nodes")
+                all_nodes.extend(nodes)
+            except (requests.RequestException, UnsupportedSubscription) as exc:
+                print(f"subscription {index} failed: {type(exc).__name__}: {exc}")
     if not all_nodes:
         raise RuntimeError("no subscription yielded parseable nodes; keeping existing pool")
     return assign_unique_names(dedupe_nodes(all_nodes))
@@ -64,8 +74,8 @@ def refresh(manager: PoolManager, probe_core: MihomoProcess, ip_client: ExitIPCl
             urls_file: Path, args) -> dict:
     nodes = fetch_nodes(urls_file)
     base = render_config(nodes, [], external_controller="127.0.0.1:19095")
-    probe_core.start(base)
     try:
+        probe_core.start(base)
         settings = ProbeSettings(
             target_url=args.target,
             stage1_rounds=args.stage1_rounds,
@@ -107,9 +117,50 @@ class ControlServer(ThreadingHTTPServer):
     allow_reuse_address = True
 
 
-def make_handler(manager: PoolManager, leases: LeaseManager | None = None):
+def _render_prometheus(manager: PoolManager, leases: LeaseManager | None,
+                       gateway: ForwardProxy | None) -> str:
+    snap = manager.store.snapshot()
+    lines = [
+        "# TYPE zenpool_members_total gauge",
+        f"zenpool_members_total {snap['members']}",
+        "# TYPE zenpool_slots_active gauge",
+        f"zenpool_slots_active {snap['active']}",
+        "# TYPE zenpool_slots_ready gauge",
+        f"zenpool_slots_ready {snap['ready']}",
+        "# TYPE zenpool_slots_degraded gauge",
+        f"zenpool_slots_degraded {snap['degraded']}",
+    ]
+    if leases is not None:
+        lines.extend([
+            "# TYPE zenpool_leases_active gauge",
+            f"zenpool_leases_active {leases.tenants.total_active_leases()}",
+        ])
+    if gateway is not None:
+        gm = gateway.metrics()
+        lines.extend([
+            "# TYPE zenpool_gateway_active_tunnels gauge",
+            f"zenpool_gateway_active_tunnels {gm['active_tunnels']}",
+            "# TYPE zenpool_gateway_connections_total counter",
+            f"zenpool_gateway_connections_total {gm['total_connections']}",
+            "# TYPE zenpool_gateway_rejected_total counter",
+            f'zenpool_gateway_rejected_total{{code="407"}} {gm["rejected_407"]}',
+            f'zenpool_gateway_rejected_total{{code="429"}} {gm["rejected_429"]}',
+            f'zenpool_gateway_rejected_total{{code="503"}} {gm["rejected_503"]}',
+            "# TYPE zenpool_gateway_errors_total counter",
+            f'zenpool_gateway_errors_total{{code="502"}} {gm["errors_502"]}',
+        ])
+    return "\n".join(lines) + "\n"
+
+
+def make_handler(manager: PoolManager, leases: LeaseManager | None = None,
+                 gateway: ForwardProxy | None = None, *,
+                 request_timeout: float = 15.0):
     class Handler(BaseHTTPRequestHandler):
-        server_version = "zenpool-control/2.0"
+        server_version = "zenpool-control/2.1"
+
+        def setup(self) -> None:
+            self.request.settimeout(request_timeout)
+            super().setup()
 
         def log_message(self, fmt, *args):
             print("control:", fmt % args)
@@ -123,6 +174,16 @@ def make_handler(manager: PoolManager, leases: LeaseManager | None = None):
             self.send_header("Cache-Control", "no-store")
             for key, value in (headers or {}).items():
                 self.send_header(key, value)
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def _text(self, status: int, body: str,
+                  content_type: str = "text/plain; version=0.0.4; charset=utf-8") -> None:
+            payload = body.encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Cache-Control", "no-store")
             self.end_headers()
             self.wfile.write(payload)
 
@@ -157,26 +218,31 @@ def make_handler(manager: PoolManager, leases: LeaseManager | None = None):
             return project
 
         def do_GET(self):
-            path = urlparse(self.path).path
+            parsed = urlparse(self.path)
+            path = parsed.path
             try:
                 if path == "/status":
-                    self._json(200, manager.status())
+                    payload = manager.status()
+                    if gateway is not None:
+                        payload["gateway"] = gateway.metrics()
+                    self._json(200, payload)
+                    return
+                if path == "/metrics":
+                    self._text(200, _render_prometheus(manager, leases, gateway))
                     return
                 if path == "/v1/status":
                     project = self._project()
                     if leases is None:
                         raise LeaseError(503, "tenant_api_disabled", "tenant API is not configured")
-                    target = None
-                    query = urlparse(self.path).query
-                    if query:
-                        for part in query.split("&"):
-                            if part.startswith("target="):
-                                target = part.split("=", 1)[1]
+                    params = parse_qs(parsed.query)
+                    target = params.get("target", [None])[0] or None
                     self._json(200, leases.status(project, target))
                     return
                 self._json(404, {"error": "not_found"})
             except LeaseError as exc:
                 self._lease_error(exc)
+            except Exception as exc:
+                self._json(500, {"error": "request_failed", "detail": str(exc)[:200]})
 
         def do_POST(self):
             path = urlparse(self.path).path
@@ -238,6 +304,8 @@ def make_handler(manager: PoolManager, leases: LeaseManager | None = None):
                 self._json(404, {"error": "not_found"})
             except LeaseError as exc:
                 self._lease_error(exc)
+            except Exception as exc:
+                self._json(500, {"error": "request_failed", "detail": str(exc)[:200]})
 
         def _lease_error(self, exc: LeaseError) -> None:
             headers = {}
@@ -259,10 +327,16 @@ def main() -> int:
     parser.add_argument("--concurrency", type=int, default=16)
     parser.add_argument("--target", default="https://www.gstatic.com/generate_204")
     parser.add_argument("--skip-geo", action="store_true")
+    parser.add_argument("--proxy-host", default="127.0.0.1",
+                        help="listen host for the forward proxy gateway")
+    parser.add_argument("--proxy-public-host", default="",
+                        help="host advertised in lease proxy URLs (defaults to --proxy-host or 127.0.0.1)")
     parser.add_argument("--proxy-port", type=int, default=8080)
     parser.add_argument("--control-port", type=int, default=8082)
     parser.add_argument("--proxy-user", default="")
     parser.add_argument("--proxy-password", default="")
+    parser.add_argument("--require-lease", action="store_true",
+                        help="require active ls_<id> lease credentials on the proxy gateway")
     parser.add_argument("--refresh-hours", default="9,15")
     parser.add_argument("--max-leases-per-slot", type=int, default=50)
     parser.add_argument("--slot-ready-timeout", type=float, default=30.0,
@@ -272,47 +346,73 @@ def main() -> int:
     parser.add_argument("--health-timeout", type=float, default=8.0)
     parser.add_argument("--health-workers", type=int, default=8)
     parser.add_argument("--health-target", default="https://www.gstatic.com/generate_204")
+    parser.add_argument("--health-fallback-target",
+                        default="https://cp.cloudflare.com/generate_204")
+    parser.add_argument("--health-max-fail-fraction", type=float, default=0.5)
+    parser.add_argument("--retention-days", type=float, default=7.0)
     args = parser.parse_args()
 
     state = Path(args.state)
     state.mkdir(parents=True, exist_ok=True)
     store = PoolStore(state / "pool.sqlite3")
     gateway_password_file = state / "gateway-password.txt"
-    if gateway_password_file.exists():
+    if args.proxy_password:
+        gateway_password = args.proxy_password
+    elif gateway_password_file.exists():
         gateway_password = gateway_password_file.read_text(encoding="utf-8").strip()
     else:
         gateway_password = __import__("secrets").token_urlsafe(32)
         gateway_password_file.write_text(gateway_password, encoding="utf-8")
+    gateway_username = args.proxy_user or "*"
+    gateway_bind_host = (args.proxy_host or "127.0.0.1").strip()
+    gateway_public_host = (
+        args.proxy_public_host.strip()
+        or (gateway_bind_host if gateway_bind_host not in ("0.0.0.0", "::", "") else "127.0.0.1")
+    )
     base_proxy_file = state / "pool-proxies.txt"
+    tenants = TenantStore(state / "tenants.sqlite3")
+    leases = LeaseManager(tenants, store,
+                          gateway_host=gateway_public_host,
+                          gateway_port=args.proxy_port,
+                          gateway_password=gateway_password,
+                          max_leases_per_slot=args.max_leases_per_slot,
+                          require_lease=args.require_lease)
     manager = PoolManager(
         store,
         MihomoProcess(Path(args.mihomo), state / "mihomo-pool", "http://127.0.0.1:19094"),
         base_proxy_file,
         settings=PoolSettings(external_controller="127.0.0.1:19094",
+                              gateway_host=gateway_public_host,
                               gateway_port=args.proxy_port, gateway_password=gateway_password,
                               slot_ready_timeout=max(5.0, args.slot_ready_timeout)),
+        on_evict=leases.evict_node,
     )
     probe_core = MihomoProcess(Path(args.mihomo), state / "mihomo-probe", "http://127.0.0.1:19095")
     ip_client = ExitIPClient(quota=IpApiQuota(rate_per_min=40))
-    gateway = ForwardProxy(store, GatewaySettings(
-        port=args.proxy_port,
-        username="*",
-        password=gateway_password,
-    ))
+    gateway = ForwardProxy(
+        store,
+        GatewaySettings(
+            host=gateway_bind_host,
+            port=args.proxy_port,
+            username=gateway_username,
+            password=gateway_password,
+            require_lease=args.require_lease,
+        ),
+        lease_resolver=leases.resolve_lease,
+        direct_auth=leases.resolve_direct_auth,
+    )
 
-    tenants = TenantStore(state / "tenants.sqlite3")
-    leases = LeaseManager(tenants, store, gateway_port=args.proxy_port,
-                          gateway_password=gateway_password,
-                          max_leases_per_slot=args.max_leases_per_slot)
     control = ControlServer(("127.0.0.1", args.control_port),
-                            make_handler(manager, leases))
+                            make_handler(manager, leases, gateway))
     refresh_hours = sorted({int(x.strip()) for x in args.refresh_hours.split(",") if x.strip()})
     if not refresh_hours or any(hour < 0 or hour > 23 for hour in refresh_hours):
         raise SystemExit("--refresh-hours must be comma-separated hours 0..23")
 
+    retention_seconds = max(3600.0, args.retention_days * 86400.0)
     shutdown = threading.Event()
     scheduler: threading.Thread | None = None
     health: HealthMonitor | None = None
+    control_started = False
     try:
         # Start from the last persisted candidates for immediate availability.
         try:
@@ -324,14 +424,27 @@ def main() -> int:
         if manager.status()["active"] == 0:
             refresh(manager, probe_core, ip_client, Path(args.subscriptions), args)
 
+        # Sweep any orphaned active leases left behind from a prior crash/restart.
+        active_node_ids = {s.node_id for s in store.active_slots()}
+        swept = leases.reconcile_active_nodes(active_node_ids, "startup_reconcile")
+        if swept:
+            print(f"startup reconcile revoked {swept} orphaned leases")
+        store.prune_events(retention_seconds=retention_seconds)
+        tenants.prune_history(retention_seconds=retention_seconds)
+
         gateway.start()
         threading.Thread(target=control.serve_forever, name="zenpool-control", daemon=True).start()
+        control_started = True
         health = HealthMonitor(store, leases, manager, interval=args.health_interval,
                                failures=args.health_failures, timeout=args.health_timeout,
                                workers=args.health_workers, target=args.health_target,
+                               fallback_target=args.health_fallback_target,
+                               max_fail_fraction=args.health_max_fail_fraction,
+                               retention_seconds=retention_seconds,
                                log=print)
         health.start()
         print(f"status: http://127.0.0.1:{args.control_port}/status")
+        print(f"metrics: http://127.0.0.1:{args.control_port}/metrics")
         print(f"tenant status: http://127.0.0.1:{args.control_port}/v1/status")
         print(f"base proxyfile: {base_proxy_file}")
 
@@ -360,7 +473,9 @@ def main() -> int:
             health.join(timeout=5)
         if scheduler is not None:
             scheduler.join(timeout=5)
-        control.shutdown()
+        if control_started:
+            control.shutdown()
+        control.server_close()
         gateway.stop()
         probe_core.stop()
         manager.mihomo.stop()

@@ -69,6 +69,57 @@ class TestPoolStore(unittest.TestCase):
         port2 = self.store.assign_ports([item.node.id], 31000)[item.node.id]
         self.assertEqual(port1, port2)
 
+    def test_restore_states_handles_reassigned_ports_without_unique_error(self):
+        a, b = result("a", "8.8.8.8"), result("b", "1.1.1.1")
+        self.store.sync_candidates([a, b])
+        ports = self.store.assign_ports([a.node.id, b.node.id], 31000)
+        self.store.set_states({a.node.id, b.node.id})
+        snap = self.store.snapshot_states()
+
+        # Simulate ports being released and swapped to different nodes before restore.
+        self.store.release_unused_ports(set())
+        self.store.assign_ports([b.node.id, a.node.id], 31000)
+        self.store.restore_states(snap)
+        restored = {m.node.id: (m.state.value, m.port) for m in self.store.list_members()}
+        self.assertEqual(restored[a.node.id], ("active", ports[a.node.id]))
+        self.assertEqual(restored[b.node.id], ("active", ports[b.node.id]))
+
+    def test_active_slots_cache_and_prune_events(self):
+        a = result("a", "8.8.8.8", delay=120)
+        self.store.sync_candidates([a])
+        self.store.assign_ports([a.node.id], 31000)
+        self.store.set_states({a.node.id})
+        first = self.store.active_slots()
+        second = self.store.active_slots()
+        self.assertIs(first, second)  # served directly from in-memory cache
+        self.assertEqual(len(first), 1)
+        self.assertEqual(first[0].port, 31000)
+
+        # Any DB write invalidates the cache immediately.
+        self.store.short_cool(a.node.id, until=time.time() + 60, reason="down")
+        self.assertEqual(self.store.active_slots(), [])
+
+        # Insert an old event and verify prune_events removes only old rows.
+        with self.store._lock, self.store._db:
+            self.store._db.execute(
+                "INSERT INTO events(at,node_id,signal,action,reason,status) VALUES(?,?,?,?,?,?)",
+                (time.time() - 10 * 86400, a.node.id, "s4", "old", "old", 0),
+            )
+        pruned = self.store.prune_events(retention_seconds=7 * 86400)
+        self.assertEqual(pruned, 1)
+        self.assertEqual(self.store.snapshot()["events"], 1)
+
+    def test_short_cool_penalizes_delay_until_fresh_probe(self):
+        a = result("a", "8.8.8.8", delay=80)
+        self.store.sync_candidates([a])
+        self.store.short_cool(a.node.id, until=0, reason="health")
+        recovered = self.store.list_members()[0]
+        self.assertEqual(recovered.state, SlotState.READY)
+        self.assertGreaterEqual(recovered.delay_ms, 5000)
+        # Fresh probe restores real delay.
+        self.store.sync_candidates([result("a", "8.8.8.8", delay=95)])
+        self.assertEqual(self.store.list_members()[0].delay_ms, 95)
+
 
 class TestPoolManager(unittest.TestCase):
     def setUp(self):
@@ -169,6 +220,47 @@ class TestPoolManager(unittest.TestCase):
         self.assertNotIn("business_verified", status)
         self.assertNotIn("model_quotas", status)
         self.assertEqual(status["active"], 1)
+
+    def test_reconcile_disambiguates_duplicate_names_across_distinct_node_ids(self):
+        node1 = Node(id="id-1", name="HK-01", type="http", server="p1.example", port=443)
+        node2 = Node(id="id-2", name="HK-01", type="http", server="p2.example", port=443)
+        items = [
+            ProbeResult(node=node1, exit_ip="8.8.8.8", exit_mode=ExitMode.STATIC, delay_ms=100, samples=("8.8.8.8", "8.8.8.8")),
+            ProbeResult(node=node2, exit_ip="1.1.1.1", exit_mode=ExitMode.STATIC, delay_ms=110, samples=("1.1.1.1", "1.1.1.1")),
+        ]
+        self.manager.accept_probe(items)
+        config = self.mihomo.apply.call_args.args[0]
+        self.assertEqual(len(config["proxies"]), 2)
+        self.assertEqual(len({ln["proxy"] for ln in config["listeners"]}), 2)
+
+    def test_reconcile_evicts_leases_for_dropped_nodes(self):
+        evicted: list[tuple[str, str]] = []
+        self.manager.on_evict = lambda node_id, reason: evicted.append((node_id, reason))
+        self.manager.accept_probe([result("a", "8.8.8.8"), result("b", "1.1.1.1")])
+        self.assertEqual(evicted, [])
+        self.manager.accept_probe([result("a", "8.8.8.8")])
+        self.assertEqual(evicted, [("id-b", "pool_reconcile")])
+
+    def test_reconcile_rolls_back_mihomo_when_wait_ports_fails(self):
+        self.manager.accept_probe([result("a", "8.8.8.8")])
+        self.mihomo.rollback.reset_mock()
+        with patch("zenpool.pool.wait_ports", return_value=False):
+            with self.assertRaises(RuntimeError):
+                self.manager.reconcile(force=True)
+        self.mihomo.rollback.assert_called_once()
+
+    def test_reconcile_restarts_crashed_mihomo(self):
+        self.manager.accept_probe([result("a", "8.8.8.8")])
+        dead = Mock()
+        dead.poll.return_value = 1
+        self.mihomo._proc = dead
+        self.mihomo.proxies.side_effect = lambda: {
+            "proxies": {n["name"]: {"name": n["name"]}
+                        for n in self.mihomo.start.call_args.args[0]["proxies"]}
+        }
+        self.manager.reconcile(force=True)
+        self.mihomo.stop.assert_called_once()
+        self.mihomo.start.assert_called_once()
 
 
 if __name__ == "__main__":

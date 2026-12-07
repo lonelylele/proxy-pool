@@ -122,7 +122,7 @@ def _to_node(item: dict, source: str, index: int) -> Node | None:
     if not (0 < port < 65536):
         return None
 
-    name = str(item.get("name") or f"{node_type}-{server}:{port}").strip()
+    name = str(item.get("name") or "").strip() or f"{node_type}-{server}:{port}"
     params = {k: v for k, v in item.items() if k not in {"name", "type", "server", "port"}}
     secret = _secret_of(params)
 

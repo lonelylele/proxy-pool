@@ -14,6 +14,7 @@ from zenpool.tenant import (  # noqa: E402
     DEFAULT_MAX_LEASES,
     DEFAULT_MAX_SLOTS,
     TenantStore,
+    _TARGET_RE,
 )
 
 
@@ -52,6 +53,9 @@ def main() -> int:
     store = TenantStore(args.db)
     try:
         if args.command == "create-project":
+            target_id = args.target.strip()
+            if target_id and not _TARGET_RE.match(target_id):
+                raise SystemExit("target id must match [A-Za-z0-9._-]{1,64}")
             project, key = store.create_project(
                 args.name,
                 max_slots=args.max_slots,
@@ -60,8 +64,8 @@ def main() -> int:
                 ban_ttl_seconds=args.ban_ttl,
                 auto_rotate=args.auto_rotate == "true",
             )
-            if args.target:
-                store.create_target(project.id, args.target)
+            if target_id:
+                store.create_target(project.id, target_id)
             print(f"project_id={project.id}")
             print(f"name={project.name}")
             print(f"key={key}")

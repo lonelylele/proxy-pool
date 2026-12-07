@@ -5,6 +5,7 @@ from __future__ import annotations
 import sys
 import unittest
 from pathlib import Path
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -141,6 +142,23 @@ class TestConfigBackup(unittest.TestCase):
             self.assertTrue((workdir / "config.prev.yaml").exists())
             self.assertIn("B", (workdir / "config.yaml").read_text(encoding="utf-8"))
             self.assertIn("A", (workdir / "config.prev.yaml").read_text(encoding="utf-8"))
+
+    def test_start_failure_cleans_up_proc_and_logfile(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            workdir = Path(tmp)
+            binary = workdir / "mihomo.exe"
+            binary.write_bytes(b"fake")
+            proc = MihomoProcess(binary=binary, workdir=workdir)
+            fake_popen = Mock()
+            fake_popen.poll.return_value = 1
+            with patch("zenpool.mihomo.subprocess.Popen", return_value=fake_popen):
+                with self.assertRaises(MihomoError):
+                    proc.start(render_config([node("A")], []))
+            self.assertIsNone(proc._proc)
+            self.assertIsNone(proc._logfile)
+            self.assertFalse(proc.is_running())
 
 
 if __name__ == "__main__":

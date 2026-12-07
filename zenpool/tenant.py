@@ -198,6 +198,12 @@ class TenantStore:
             """
         )
         self._db.commit()
+        self._lease_cache_ver: int = -1
+        self._active_lease_cache: dict[str, tuple[int, str, float, str, str]] = {}
+        self._session_lease_cache: dict[tuple[str, str, str], tuple[str, int, str, float]] = {}
+        self._blocked_cache: dict[tuple[str, str, str], float] = {}
+        self._key_cache: dict[str, Project] = {}
+        self._targets_cache: dict[str, list[str]] = {}
 
     def close(self) -> None:
         with self._lock:
@@ -501,7 +507,7 @@ class TenantStore:
             self._db.execute(
                 "INSERT INTO project_target_slot_state(project_id,target_id,node_id,state,"
                 "until,reason,success_count,failure_count,last_latency_ms,updated_at) "
-                "VALUES(?,?,?,?,?,?,0,0,0,?) "
+                "VALUES(?,?,?,?,?,?,0,1,0,?) "
                 "ON CONFLICT(project_id,target_id,node_id) DO UPDATE SET "
                 "state=excluded.state,"
                 "until=CASE WHEN project_target_slot_state.until>excluded.until "
@@ -565,126 +571,353 @@ class TenantStore:
                 (time.time(), project_id, target_id, node_id, slot_port, action, reason, status),
             )
 
+    def _refresh_lease_cache_locked(self) -> None:
+        ver = self._db.total_changes
+        if self._lease_cache_ver == ver:
+            return
+        lease_rows = self._db.execute(
+            "SELECT id, slot_port, node_id, expires_at, project_id, target_id, session "
+            "FROM leases WHERE state='active'"
+        ).fetchall()
+        self._active_lease_cache = {}
+        self._session_lease_cache = {}
+        for row in lease_rows:
+            slot_port = int(row["slot_port"])
+            node_id = row["node_id"]
+            expires_at = float(row["expires_at"])
+            project_id = row["project_id"]
+            target_id = row["target_id"]
+            self._active_lease_cache[row["id"]] = (
+                slot_port, node_id, expires_at, project_id, target_id,
+            )
+            self._session_lease_cache[(project_id, target_id, row["session"])] = (
+                row["id"], slot_port, node_id, expires_at,
+            )
+        state_rows = self._db.execute(
+            "SELECT project_id, target_id, node_id, until FROM project_target_slot_state "
+            "WHERE state IN ('ban','cooldown','quota') AND until>0"
+        ).fetchall()
+        self._blocked_cache = {
+            (row["project_id"], row["target_id"], row["node_id"]): float(row["until"])
+            for row in state_rows
+        }
+        project_rows = self._db.execute("SELECT * FROM projects").fetchall()
+        self._key_cache = {row["key_hash"]: self._project(row) for row in project_rows}
+        target_rows = self._db.execute(
+            "SELECT project_id, id FROM targets ORDER BY id"
+        ).fetchall()
+        targets_map: dict[str, list[str]] = {}
+        for row in target_rows:
+            targets_map.setdefault(row["project_id"], []).append(row["id"])
+        self._targets_cache = targets_map
+        self._lease_cache_ver = ver
+
+    def cached_authenticate(self, key: str) -> Project | None:
+        if not key:
+            return None
+        key_hash = _key_hash(key)
+        with self._lock:
+            self._refresh_lease_cache_locked()
+            return self._key_cache.get(key_hash)
+
+    def cached_target_ids(self, project_id: str) -> list[str]:
+        with self._lock:
+            self._refresh_lease_cache_locked()
+            return list(self._targets_cache.get(project_id, ()))
+
+    def cached_session_lease(
+        self,
+        project_id: str,
+        target_id: str,
+        session: str,
+        now: float | None = None,
+    ) -> tuple[str, int, str, float] | None:
+        """Fast in-memory lookup of an active, unblocked session lease."""
+        now = time.time() if now is None else now
+        with self._lock:
+            self._refresh_lease_cache_locked()
+            entry = self._session_lease_cache.get((project_id, target_id, session))
+            if entry is None:
+                return None
+            lease_id, slot_port, node_id, expires_at = entry
+            if expires_at <= now:
+                return None
+            blocked_until = self._blocked_cache.get((project_id, target_id, node_id), 0.0)
+            if blocked_until > now:
+                return None
+            return lease_id, slot_port, node_id, expires_at
+
+    def resolve_active_lease(self, lease_id: str, now: float | None = None) -> tuple[int, str] | None:
+        """Fast in-memory lookup for the proxy data plane (zero SQL when unchanged)."""
+        now = time.time() if now is None else now
+        with self._lock:
+            self._refresh_lease_cache_locked()
+            entry = self._active_lease_cache.get(lease_id)
+            if entry is None:
+                return None
+            slot_port, node_id, expires_at, project_id, target_id = entry
+            if expires_at <= now:
+                return None
+            blocked_until = self._blocked_cache.get((project_id, target_id, node_id), 0.0)
+            if blocked_until > now:
+                return None
+            return slot_port, node_id
+
+    def reconcile_active_nodes(self, active_node_ids: set[str],
+                               reason: str = "startup_reconcile") -> int:
+        """Revoke active leases whose node is no longer ACTIVE in the global pool."""
+        now = time.time()
+        with self._lock, self._db:
+            rows = self._db.execute(
+                "SELECT id, project_id, target_id, node_id, slot_port "
+                "FROM leases WHERE state='active'"
+            ).fetchall()
+            revoked = 0
+            for row in rows:
+                if row["node_id"] not in active_node_ids:
+                    self._db.execute(
+                        "UPDATE leases SET state='revoked' WHERE id=? AND state='active'",
+                        (row["id"],),
+                    )
+                    self._db.execute(
+                        "INSERT INTO tenant_events(at,project_id,target_id,node_id,slot_port,"
+                        "action,reason) VALUES(?,?,?,?,?,?,?)",
+                        (now, row["project_id"], row["target_id"], row["node_id"],
+                         row["slot_port"], "revoke", reason),
+                    )
+                    revoked += 1
+            return revoked
+
+    def prune_history(self, *, retention_seconds: float = 7 * 86400) -> dict[str, int]:
+        """Remove expired/revoked leases and old tenant events beyond the retention window."""
+        now = time.time()
+        cutoff = now - max(60.0, retention_seconds)
+        with self._lock, self._db:
+            self._db.execute(
+                "UPDATE leases SET state='expired' WHERE state='active' AND expires_at<=?",
+                (now,),
+            )
+            cur_leases = self._db.execute(
+                "DELETE FROM leases WHERE state!='active' AND last_seen<? AND expires_at<?",
+                (cutoff, cutoff),
+            )
+            cur_events = self._db.execute(
+                "DELETE FROM tenant_events WHERE at<?",
+                (cutoff,),
+            )
+            return {"leases": int(cur_leases.rowcount), "events": int(cur_events.rowcount)}
+
+    def total_active_leases(self) -> int:
+        with self._lock:
+            row = self._db.execute(
+                "SELECT COUNT(*) AS n FROM leases WHERE state='active'"
+            ).fetchone()
+        return int(row["n"])
+
 
 class LeaseManager:
     def __init__(self, tenants: TenantStore, pool: PoolStore, *,
+                 gateway_host: str = "127.0.0.1",
                  gateway_port: int = 8080, gateway_password: str = "",
                  max_leases_per_slot: int = DEFAULT_MAX_LEASES_PER_SLOT,
+                 require_lease: bool = False,
                  log=None) -> None:
         self.tenants = tenants
         self.pool = pool
+        self.gateway_host = (gateway_host or "127.0.0.1").strip()
         self.gateway_port = gateway_port
         self.gateway_password = gateway_password
         self.max_leases_per_slot = max(1, max_leases_per_slot)
+        self.require_lease = require_lease
         self.log = log or (lambda _message: None)
+        self._lock = threading.RLock()
 
     def authenticate(self, key: str) -> Project | None:
         return self.tenants.authenticate(key)
 
     def lease(self, project: Project, target_id: str, session: str,
               ttl_seconds: int | None = None) -> dict:
-        target = self.tenants.get_target(project.id, target_id)
-        if target is None:
-            raise LeaseError(404, "unknown_target", f"unknown target {target_id}")
-        session = (session or "").strip()
-        if not session or len(session) > 256:
-            raise LeaseError(400, "invalid_session", "session must be 1..256 characters")
-        ttl = self._lease_ttl(project, ttl_seconds)
-        now = time.time()
-        self.tenants.cleanup(now)
+        with self._lock:
+            target = self.tenants.get_target(project.id, target_id)
+            if target is None:
+                raise LeaseError(404, "unknown_target", f"unknown target {target_id}")
+            session = (session or "").strip()
+            if not session or len(session) > 256:
+                raise LeaseError(400, "invalid_session", "session must be 1..256 characters")
+            ttl = self._lease_ttl(project, ttl_seconds)
+            now = time.time()
+            self.tenants.cleanup(now)
 
-        existing = self.tenants.active_lease(project.id, target.id, session)
-        if existing is not None:
-            member = self._member_by_node(existing.node_id)
-            if (member is not None and member.port == existing.slot_port
-                    and member.state is SlotState.ACTIVE
-                    and not self._blocked(project.id, target.id, member.node.id, now)):
-                updated = self.tenants.extend_lease(existing.id, now + ttl)
-                return self._lease_json(updated or existing, member, reused=True)
-            self.tenants.revoke_lease(existing.id, "replaced")
+            existing = self.tenants.active_lease(project.id, target.id, session)
+            if existing is not None:
+                member = self._member_by_node(existing.node_id)
+                if (member is not None and member.port == existing.slot_port
+                        and member.state is SlotState.ACTIVE
+                        and not self._blocked(project.id, target.id, member.node.id, now)):
+                    updated = self.tenants.extend_lease(existing.id, now + ttl)
+                    return self._lease_json(updated or existing, member, reused=True)
+                self.tenants.revoke_lease(existing.id, "replaced")
 
-        member = self._select(project, target, now, exclude=set())
-        lease = self.tenants.create_lease(project.id, target.id, session,
-                                         member.node.id, member.port, now + ttl)
-        self.tenants.event(project.id, target.id, member.node.id, member.port,
-                           "lease", "created", 0)
-        return self._lease_json(lease, member, reused=False)
+            member = self._select(project, target, now, exclude=set())
+            lease = self.tenants.create_lease(project.id, target.id, session,
+                                             member.node.id, member.port, now + ttl)
+            self.tenants.event(project.id, target.id, member.node.id, member.port,
+                               "lease", "created", 0)
+            return self._lease_json(lease, member, reused=False)
 
     def report(self, project: Project, lease_id: str, payload: Mapping[str, Any]) -> dict:
-        lease = self.tenants.get_lease(lease_id)
-        if lease is None or lease.project_id != project.id:
-            raise LeaseError(404, "lease_not_found", "unknown lease")
-        now = time.time()
-        if lease.state != "active":
-            raise LeaseError(410, "lease_revoked", f"lease is {lease.state}")
-        if lease.expires_at <= now:
-            self.tenants.cleanup(now)
-            raise LeaseError(410, "lease_expired", "lease expired")
+        with self._lock:
+            lease = self.tenants.get_lease(lease_id)
+            if lease is None or lease.project_id != project.id:
+                raise LeaseError(404, "lease_not_found", "unknown lease")
+            now = time.time()
+            if lease.state != "active":
+                raise LeaseError(410, "lease_revoked", f"lease is {lease.state}")
+            if lease.expires_at <= now:
+                self.tenants.cleanup(now)
+                raise LeaseError(410, "lease_expired", "lease expired")
 
-        action = str(payload.get("action") or "").strip().lower()
-        if action == "ok":
-            self.tenants.record_ok(project.id, lease.target_id, lease.node_id,
-                                   self._latency(payload))
-            updated = self.tenants.extend_lease(
-                lease.id, now + self._lease_ttl(project, payload.get("ttl_seconds")))
-            member = self._member_by_node(lease.node_id)
-            return {"action": "ok", "lease": self._lease_json(updated or lease, member, True)
-                    if member else None}
-        if action == "ignore":
-            self.tenants.extend_lease(
-                lease.id, now + self._lease_ttl(project, payload.get("ttl_seconds")))
-            self.tenants.event(project.id, lease.target_id, lease.node_id, lease.slot_port,
-                               "ignore", self._reason(payload), self._status(payload))
-            return {"action": "ignore", "lease_id": lease.id}
-        if action == "rotate":
-            return self._rotate(project, lease, payload)
-        if action in _BLOCKING_STATES:
-            return self._block(project, lease, action, payload)
-        raise LeaseError(400, "invalid_action",
-                         "action must be ok, ignore, rotate, cooldown, ban, or quota")
+            action = str(payload.get("action") or "").strip().lower()
+            if action == "ok":
+                member = self._member_by_node(lease.node_id)
+                if (member is None or member.state is not SlotState.ACTIVE
+                        or member.port != lease.slot_port):
+                    self.tenants.revoke_lease(lease.id, "slot_unavailable")
+                    raise LeaseError(410, "lease_revoked", "lease slot is no longer active")
+                self.tenants.record_ok(project.id, lease.target_id, lease.node_id,
+                                       self._latency(payload))
+                updated = self.tenants.extend_lease(
+                    lease.id, now + self._lease_ttl(project, payload.get("ttl_seconds")))
+                return {"action": "ok", "lease": self._lease_json(updated or lease, member, True)}
+            if action == "ignore":
+                self.tenants.extend_lease(
+                    lease.id, now + self._lease_ttl(project, payload.get("ttl_seconds")))
+                self.tenants.event(project.id, lease.target_id, lease.node_id, lease.slot_port,
+                                   "ignore", self._reason(payload), self._status(payload))
+                return {"action": "ignore", "lease_id": lease.id}
+            if action == "rotate":
+                return self._rotate(project, lease, payload)
+            if action in _BLOCKING_STATES:
+                return self._block(project, lease, action, payload)
+            raise LeaseError(400, "invalid_action",
+                             "action must be ok, ignore, rotate, cooldown, ban, or quota")
 
     def rotate(self, project: Project, lease_id: str,
                ttl_seconds: int | None = None) -> dict:
-        lease = self.tenants.get_lease(lease_id)
-        if lease is None or lease.project_id != project.id:
-            raise LeaseError(404, "lease_not_found", "unknown lease")
-        if lease.state != "active":
-            raise LeaseError(410, "lease_revoked", f"lease is {lease.state}")
-        return self._rotate(project, lease, {"ttl_seconds": ttl_seconds})
+        with self._lock:
+            lease = self.tenants.get_lease(lease_id)
+            if lease is None or lease.project_id != project.id:
+                raise LeaseError(404, "lease_not_found", "unknown lease")
+            now = time.time()
+            if lease.state != "active":
+                raise LeaseError(410, "lease_revoked", f"lease is {lease.state}")
+            if lease.expires_at <= now:
+                self.tenants.cleanup(now)
+                raise LeaseError(410, "lease_expired", "lease expired")
+            return self._rotate(project, lease, {"ttl_seconds": ttl_seconds})
 
     def release(self, project: Project, lease_id: str) -> dict:
-        lease = self.tenants.get_lease(lease_id)
-        if lease is None or lease.project_id != project.id:
-            raise LeaseError(404, "lease_not_found", "unknown lease")
-        released = self.tenants.revoke_lease(lease.id, "released")
-        return {"released": released, "lease_id": lease.id}
+        with self._lock:
+            lease = self.tenants.get_lease(lease_id)
+            if lease is None or lease.project_id != project.id:
+                raise LeaseError(404, "lease_not_found", "unknown lease")
+            released = self.tenants.revoke_lease(lease.id, "released")
+            return {"released": released, "lease_id": lease.id}
 
     def status(self, project: Project, target_id: str | None = None) -> dict:
-        now = time.time()
-        self.tenants.cleanup(now)
-        target_ids = [target_id] if target_id else [t.id for t in self.tenants.list_targets(project.id)]
-        targets = {}
-        for item in target_ids:
-            target = self.tenants.get_target(project.id, item)
-            if target is None:
-                raise LeaseError(404, "unknown_target", f"unknown target {item}")
-            targets[item] = {
-                "states": self.tenants.state_counts(project.id, target.id),
-                "leases": sum(1 for lease in self._active_leases(project.id, target.id)),
+        with self._lock:
+            now = time.time()
+            self.tenants.cleanup(now)
+            target_ids = [target_id] if target_id else [t.id for t in self.tenants.list_targets(project.id)]
+            targets = {}
+            for item in target_ids:
+                target = self.tenants.get_target(project.id, item)
+                if target is None:
+                    raise LeaseError(404, "unknown_target", f"unknown target {item}")
+                targets[item] = {
+                    "states": self.tenants.state_counts(project.id, target.id),
+                    "leases": sum(1 for lease in self._active_leases(project.id, target.id)),
+                }
+            active = self.tenants.project_lease_count(project.id)
+            return {
+                "project": project.id,
+                "name": project.name,
+                "targets": targets,
+                "leases": active,
+                "slots": len(self.tenants.project_nodes(project.id)),
+                "capacity": {"max_slots": project.max_slots, "max_leases": project.max_leases,
+                             "max_leases_per_slot": self.max_leases_per_slot},
             }
-        active = self.tenants.project_lease_count(project.id)
-        return {
-            "project": project.id,
-            "name": project.name,
-            "targets": targets,
-            "leases": active,
-            "slots": len(self.tenants.project_nodes(project.id)),
-            "capacity": {"max_slots": project.max_slots, "max_leases": project.max_leases,
-                         "max_leases_per_slot": self.max_leases_per_slot},
-        }
 
     def evict_node(self, node_id: str, reason: str) -> int:
-        return self.tenants.revoke_node_leases(node_id, reason)
+        with self._lock:
+            return self.tenants.revoke_node_leases(node_id, reason)
+
+    def resolve_lease(self, lease_id: str) -> tuple[int, str] | None:
+        return self.tenants.resolve_active_lease(lease_id)
+
+    def resolve_direct_auth(self, username: str, project_key: str) -> tuple[int, str] | None:
+        """Authenticate a zero-API proxy connection using ``<target>~<session>:<project_key>``.
+
+        Supported username forms when ``password`` is a valid project key:
+        - ``<target>~<session>`` or ``<target>+<session>``
+        - ``<target>`` (uses session ``"default"``)
+        - ``<session>`` (when the project has exactly one registered target)
+
+        Returns ``(slot_port, node_id)`` on success, ``None`` if authentication or target
+        resolution fails, or raises ``LeaseError`` (429/503) when the pool is saturated.
+        """
+        project = self.tenants.cached_authenticate(project_key)
+        if project is None:
+            return None
+        user = (username or "").strip()
+        if not user:
+            return None
+
+        target_ids = self.tenants.cached_target_ids(project.id)
+        if not target_ids:
+            return None
+
+        target_id = ""
+        session = ""
+        for sep in ("~", "+"):
+            if sep in user:
+                left, right = user.split(sep, 1)
+                target_id = left.strip()
+                session = right.strip() or "default"
+                break
+        else:
+            if user in target_ids:
+                target_id = user
+                session = "default"
+            elif len(target_ids) == 1:
+                target_id = target_ids[0]
+                session = user
+            else:
+                return None
+
+        if target_id not in target_ids or not session or len(session) > 256:
+            return None
+
+        now = time.time()
+        cached = self.tenants.cached_session_lease(project.id, target_id, session, now)
+        if cached is not None:
+            lease_id, slot_port, node_id, expires_at = cached
+            active = {s.node_id: s.port for s in self.pool.active_slots() if s.ban_until <= now}
+            if active.get(node_id) == slot_port:
+                # Avoid writing SQLite on every TCP connect; renew only when past half TTL.
+                if expires_at - now <= project.lease_ttl_seconds * 0.5:
+                    with self._lock:
+                        self.tenants.extend_lease(lease_id, now + project.lease_ttl_seconds)
+                return slot_port, node_id
+
+        result = self.lease(project, target_id, session)
+        return int(result["slot"]), str(result["node_id"])
+
+    def reconcile_active_nodes(self, active_node_ids: set[str],
+                               reason: str = "startup_reconcile") -> int:
+        with self._lock:
+            return self.tenants.reconcile_active_nodes(active_node_ids, reason)
 
     # -- internals ----------------------------------------------------------
 
@@ -727,7 +960,7 @@ class LeaseManager:
         return bool(state and state.state in _BLOCKING_STATES and state.until > now)
 
     def _select(self, project: Project, target: Target, now: float,
-                exclude: set[str]) -> StoredMember:
+                exclude: set[str], *, replacing_lease: Lease | None = None) -> StoredMember:
         members = [m for m in self.pool.list_members(include_banned=False)
                    if m.port is not None and m.state is SlotState.ACTIVE]
         if not members:
@@ -745,7 +978,8 @@ class LeaseManager:
                 ip_counts[ip] = ip_counts.get(ip, 0) + int(count)
         project_nodes = self.tenants.project_nodes(project.id)
         project_leases = self.tenants.project_lease_count(project.id)
-        if project.max_leases > 0 and project_leases >= project.max_leases:
+        effective_leases = max(0, project_leases - (1 if replacing_lease is not None else 0))
+        if project.max_leases > 0 and effective_leases >= project.max_leases:
             raise LeaseError(429, "capacity_exceeded", "project lease limit reached")
         states = self.tenants.states(project.id, target.id)
         eligible_project_nodes = {
@@ -802,7 +1036,9 @@ class LeaseManager:
     def _lease_json(self, lease: Lease, member: StoredMember | None, reused: bool) -> dict:
         port = lease.slot_port
         auth = f":{self.gateway_password}" if self.gateway_password else ""
-        proxy = f"http://slot-{port}{auth}@127.0.0.1:{self.gateway_port}"
+        lease_proxy = f"http://{lease.id}{auth}@{self.gateway_host}:{self.gateway_port}"
+        proxy = (lease_proxy if self.require_lease
+                 else f"http://slot-{port}{auth}@{self.gateway_host}:{self.gateway_port}")
         return {
             "lease_id": lease.id,
             "project": lease.project_id,
@@ -812,6 +1048,7 @@ class LeaseManager:
             "node_id": lease.node_id,
             "exit_ip": member.exit_ip if member else "",
             "proxy": proxy,
+            "lease_proxy": lease_proxy,
             "expires_at": _iso(lease.expires_at),
             "reused": reused,
         }
@@ -822,8 +1059,11 @@ class LeaseManager:
             raise LeaseError(404, "unknown_target", f"unknown target {lease.target_id}")
         now = time.time()
         ttl = self._lease_ttl(project, payload.get("ttl_seconds"))
+        # Pick the replacement BEFORE revoking the old lease so a failed rotation
+        # (e.g. no other eligible slot) does not destroy the caller's healthy lease.
+        member = self._select(project, target, now, exclude={lease.node_id},
+                              replacing_lease=lease)
         self.tenants.revoke_lease(lease.id, "rotated")
-        member = self._select(project, target, now, exclude={lease.node_id})
         new_lease = self.tenants.create_lease(project.id, target.id, lease.session,
                                              member.node.id, member.port, now + ttl)
         self.tenants.event(project.id, target.id, member.node.id, member.port,
@@ -880,6 +1120,10 @@ class HealthMonitor(threading.Thread):
                  *, interval: float = 30.0, failures: int = 3,
                  cooldown: float = 3600.0,
                  target: str = "https://www.gstatic.com/generate_204",
+                 fallback_target: str = "",
+                 max_fail_fraction: float = 0.5,
+                 prune_interval: float = 3600.0,
+                 retention_seconds: float = 7 * 86400,
                  timeout: float = 8.0, workers: int = 8, log=None) -> None:
         super().__init__(name="slot-health", daemon=True)
         self.pool = pool
@@ -889,13 +1133,17 @@ class HealthMonitor(threading.Thread):
         self.failures = max(1, failures)
         self.cooldown = max(60.0, cooldown)
         self.target = target
+        self.fallback_target = (fallback_target or "").strip()
+        self.max_fail_fraction = max(0.0, min(1.0, max_fail_fraction))
+        self.prune_interval = max(60.0, prune_interval)
+        self.retention_seconds = max(60.0, retention_seconds)
         self.timeout = max(1.0, timeout)
         self.workers = max(1, workers)
         self.log = log or (lambda _message: None)
         self._stop = threading.Event()
         self._strikes: dict[str, int] = {}
-        self._tripped: set[str] = set()
         self._last_empty_reconcile = 0.0
+        self._last_prune = time.time()
 
     def stop(self) -> None:
         self._stop.set()
@@ -912,21 +1160,47 @@ class HealthMonitor(threading.Thread):
         if not port_open(port, timeout=1.0):
             return False
         proxy = f"http://127.0.0.1:{port}"
+        urls = [self.target]
+        if self.fallback_target and self.fallback_target != self.target:
+            urls.append(self.fallback_target)
         session = requests.Session()
         session.trust_env = False
         try:
-            response = session.get(
-                self.target,
-                proxies={"http": proxy, "https": proxy},
-                timeout=self.timeout,
-            )
-            return 200 <= response.status_code < 400
-        except Exception:
+            for url in urls:
+                try:
+                    response = session.get(
+                        url,
+                        proxies={"http": proxy, "https": proxy},
+                        timeout=self.timeout,
+                    )
+                    if 200 <= response.status_code < 400:
+                        return True
+                except Exception:
+                    continue
             return False
         finally:
             session.close()
 
+    def _maybe_prune(self, now: float) -> None:
+        if now - self._last_prune < self.prune_interval:
+            return
+        self._last_prune = now
+        try:
+            pruned_pool = self.pool.prune_events(retention_seconds=self.retention_seconds)
+            pruned_tenant = self.leases.tenants.prune_history(
+                retention_seconds=self.retention_seconds
+            )
+            if pruned_pool or pruned_tenant["leases"] or pruned_tenant["events"]:
+                self.log(
+                    f"db retention prune: pool_events={pruned_pool} "
+                    f"leases={pruned_tenant['leases']} tenant_events={pruned_tenant['events']}"
+                )
+        except Exception as exc:
+            self.log(f"db retention prune failed: {type(exc).__name__}: {exc}")
+
     def _tick(self) -> None:
+        now = time.time()
+        self._maybe_prune(now)
         members = [
             m for m in self.pool.list_members(include_banned=False)
             if m.port is not None and m.state is SlotState.ACTIVE
@@ -937,7 +1211,6 @@ class HealthMonitor(threading.Thread):
             # only otherwise triggered by this monitor or by the daily refresh, and both
             # need an active slot to start from. Stored READY members can be promoted,
             # so try to recover instead of returning silently.
-            now = time.time()
             if now - self._last_empty_reconcile >= self.interval:
                 self._last_empty_reconcile = now
                 try:
@@ -948,23 +1221,37 @@ class HealthMonitor(threading.Thread):
                     self.log("empty-pool reconcile failed: %s: %s"
                              % (type(exc).__name__, exc))
             return
+        active_ids = {m.node.id for m in members}
+        for stale_id in list(self._strikes):
+            if stale_id not in active_ids:
+                self._strikes.pop(stale_id, None)
         with ThreadPoolExecutor(max_workers=self.workers) as executor:
             results = list(executor.map(lambda m: (m, self._probe(m.port)), members))
+        failed_count = sum(1 for _, healthy in results if not healthy)
+        if (len(members) >= 3 and self.max_fail_fraction < 1.0
+                and (failed_count / len(members)) > self.max_fail_fraction):
+            self.log(
+                f"global health circuit breaker: {failed_count}/{len(members)} slots failed "
+                f"in one tick (> {self.max_fail_fraction:.0%}); skipping strikes to avoid pool wipeout"
+            )
+            return
+        tripped_any = False
         for member, healthy in results:
             if healthy:
                 self._strikes.pop(member.node.id, None)
-                self._tripped.discard(member.node.id)
                 continue
             strikes = self._strikes.get(member.node.id, 0) + 1
             self._strikes[member.node.id] = strikes
-            if strikes < self.failures or member.node.id in self._tripped:
+            if strikes < self.failures:
                 continue
-            self._tripped.add(member.node.id)
+            self._strikes.pop(member.node.id, None)
             evicted = self.leases.evict_node(member.node.id, "global_health")
             self.log(f"global health: slot {member.port} ({member.exit_ip}) failed "
                      f"HTTPS probe {strikes} times; revoked {evicted} leases")
             self.pool.short_cool(member.node.id, until=time.time() + self.cooldown,
                                  reason="global health: HTTPS probe failed", signal="s4")
+            tripped_any = True
+        if tripped_any:
             try:
                 self.manager.reconcile(force=True)
             except Exception as exc:

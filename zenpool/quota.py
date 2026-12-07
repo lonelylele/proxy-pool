@@ -97,10 +97,12 @@ class IpApiQuota:
         # 剩余 0 次：把桶清空并按 X-Ttl 挡住，避免下一次直接吃 429
         if remaining <= 0:
             self.bucket._tokens = 0.0
+            self.bucket._last = self._clock()
             if ttl:
                 self._blocked_until = max(self._blocked_until, self._clock() + ttl)
         elif remaining <= 2:
             # 逼近上限时把桶的容量压到剩余量，防止突发打穿
+            self.bucket._refill()
             self.bucket._tokens = min(self.bucket._tokens, float(remaining))
 
     def on_429(self, retry_after: float | None = None, ttl: int | None = None) -> None:
