@@ -365,9 +365,10 @@ def main() -> int:
         gateway_password_file.write_text(gateway_password, encoding="utf-8")
     gateway_username = args.proxy_user or "*"
     gateway_bind_host = (args.proxy_host or "127.0.0.1").strip()
+    first_bind_host = gateway_bind_host.split(",")[0].strip() if gateway_bind_host else "127.0.0.1"
     gateway_public_host = (
         args.proxy_public_host.strip()
-        or (gateway_bind_host if gateway_bind_host not in ("0.0.0.0", "::", "") else "127.0.0.1")
+        or (first_bind_host if first_bind_host not in ("0.0.0.0", "::", "") else "127.0.0.1")
     )
     base_proxy_file = state / "pool-proxies.txt"
     tenants = TenantStore(state / "tenants.sqlite3")

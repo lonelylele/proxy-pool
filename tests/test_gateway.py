@@ -320,6 +320,33 @@ class TestForwardProxy(unittest.TestCase):
             proxy.stop()
             tenants.close()
 
+    def test_best_region_routing_and_matching(self):
+        from zenpool.gateway import _matches_region
+
+        self.assertTrue(_matches_region("US-Los Angeles-123", "US"))
+        self.assertTrue(_matches_region("美国-洛杉矶-01", "US"))
+        self.assertFalse(_matches_region("SG-Singapore-123", "US"))
+        self.assertFalse(_matches_region("HK-Hong Kong-123", "US"))
+
+        with self.store._db:
+            self.store._db.execute(
+                "INSERT INTO members(node_id,name,type,server,port,params_json,exit_ip,exit_mode,delay_ms,state,slot_port,last_seen) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                ("node-us", "US-Los Angeles-1", "http", "1.1.1.2", 8080, "{}", "2.2.2.2",
+                 ExitMode.STATIC.value, 120, SlotState.ACTIVE.value, self.slot_port + 1, time.time()),
+            )
+
+        proxy = ForwardProxy(
+            self.store,
+            GatewaySettings(port=0, username="*", password="pw",
+                            require_lease=False, connect_timeout=1),
+            log=lambda _: None,
+        )
+        picked_us = proxy._pick_slot(region_filter="US")
+        self.assertIsNotNone(picked_us)
+        self.assertEqual(picked_us.node_id, "node-us")
+        self.assertIsNone(proxy._pick_slot(region_filter="FR"))
+
 
 if __name__ == "__main__":
     unittest.main()

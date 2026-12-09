@@ -110,9 +110,11 @@ class ForwardProxy:
         self.log(f"HTTP proxy listening on {host}:{port}")
 
     async def _start_server(self) -> asyncio.AbstractServer:
+        hosts = [h.strip() for h in str(self.settings.host).split(",") if h.strip()]
+        bind_host: str | list[str] = hosts if len(hosts) > 1 else (hosts[0] if hosts else "127.0.0.1")
         return await asyncio.start_server(
             self._accept_client,
-            self.settings.host,
+            bind_host,
             self.settings.port,
             backlog=256,
         )
@@ -186,6 +188,7 @@ class ForwardProxy:
 
             forced_port: int | None = None
             expected_node_id: str | None = None
+            region_filter: str | None = None
             if self.settings.username == "*":
                 credentials = _basic_auth(lines[1:])
                 if credentials is None:
@@ -211,6 +214,10 @@ class ForwardProxy:
                             self._inc_stat("rejected_407")
                             await _proxy_auth_required_async(client_writer)
                             return
+                    elif not self.settings.require_lease and (user == "best" or user.startswith("best-")):
+                        region_tag = user[5:].strip().upper() if user.startswith("best-") else ""
+                        if region_tag and region_tag != "ANY":
+                            region_filter = region_tag
                     else:
                         self._inc_stat("rejected_407")
                         await _proxy_auth_required_async(client_writer)
@@ -247,7 +254,12 @@ class ForwardProxy:
                 await _proxy_auth_required_async(client_writer)
                 return
 
-            slot = self._pick_slot(forced_port, expected_node_id=expected_node_id, reserve=True)
+            slot = self._pick_slot(
+                forced_port,
+                expected_node_id=expected_node_id,
+                region_filter=region_filter,
+                reserve=True,
+            )
             if slot is None:
                 self._inc_stat("rejected_503")
                 await _reply_async(client_writer, 503, "No active proxy slots")
@@ -371,6 +383,7 @@ class ForwardProxy:
         forced_port: int | None = None,
         *,
         expected_node_id: str | None = None,
+        region_filter: str | None = None,
         reserve: bool = False,
     ) -> ActiveSlot | None:
         now = time.time()
@@ -380,6 +393,7 @@ class ForwardProxy:
             if s.ban_until <= now
             and (forced_port is None or s.port == forced_port)
             and (expected_node_id is None or s.node_id == expected_node_id)
+            and (region_filter is None or _matches_region(s.name, region_filter))
         ]
         with self._lock:
             candidates = [
@@ -528,6 +542,38 @@ def _parse_slot_user(username: str) -> int | None:
         return int(username[5:])
     except ValueError:
         return None
+
+
+_REGION_ALIASES: dict[str, tuple[str, ...]] = {
+    "US": ("美国", "洛杉矶", "圣何塞", "纽约", "西雅图", "达拉斯", "芝加哥", "迈阿密", "华盛顿", "阿什本"),
+    "JP": ("日本", "东京", "大阪"),
+    "SG": ("新加坡", "狮城"),
+    "HK": ("香港",),
+    "TW": ("台湾", "台北"),
+    "GB": ("英国", "伦敦"),
+    "DE": ("德国", "法兰克福"),
+    "KR": ("韩国", "首尔"),
+}
+
+
+def _matches_region(name: str, region: str) -> bool:
+    if not name or not region:
+        return False
+    upper = name.strip().upper()
+    code = region.strip().upper()
+    if (
+        upper == code
+        or upper.startswith(f"{code}-")
+        or upper.startswith(f"{code}_")
+        or upper.startswith(f"{code} ")
+        or f"[{code}]" in upper
+        or f"-{code}-" in upper
+    ):
+        return True
+    for alias in _REGION_ALIASES.get(code, ()):
+        if alias in name:
+            return True
+    return False
 
 
 def _slot_from_auth(lines: list[str]) -> int | None:
