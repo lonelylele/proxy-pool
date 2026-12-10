@@ -329,6 +329,13 @@ class TestForwardProxy(unittest.TestCase):
         self.assertFalse(_matches_region("HK-Hong Kong-123", "US"))
 
         with self.store._db:
+            # Fast Cloudflare anycast IP mislabeled as US (50ms) must be skipped in favor of real US IP (120ms)
+            self.store._db.execute(
+                "INSERT INTO members(node_id,name,type,server,port,params_json,exit_ip,exit_mode,delay_ms,state,slot_port,last_seen) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                ("node-cf-anycast", "US-Los Angeles-CF", "http", "1.1.1.3", 8080, "{}", "172.67.72.0",
+                 ExitMode.STATIC.value, 50, SlotState.ACTIVE.value, self.slot_port + 2, time.time()),
+            )
             self.store._db.execute(
                 "INSERT INTO members(node_id,name,type,server,port,params_json,exit_ip,exit_mode,delay_ms,state,slot_port,last_seen) "
                 "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",

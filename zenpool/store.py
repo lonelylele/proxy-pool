@@ -40,6 +40,7 @@ class ActiveSlot:
     delay_ms: int
     ban_until: float
     name: str = ""
+    exit_ip: str = ""
 
 
 class PoolStore:
@@ -267,7 +268,7 @@ class PoolStore:
             if self._active_cache is not None and self._active_cache_ver == ver:
                 return self._active_cache
             rows = self._db.execute(
-                "SELECT node_id, name, slot_port, delay_ms, ban_until FROM members "
+                "SELECT node_id, name, exit_ip, slot_port, delay_ms, ban_until FROM members "
                 "WHERE state='active' AND slot_port IS NOT NULL ORDER BY delay_ms ASC"
             ).fetchall()
             slots = [
@@ -277,6 +278,7 @@ class PoolStore:
                     delay_ms=int(row["delay_ms"]),
                     ban_until=float(row["ban_until"]),
                     name=str(row["name"] or ""),
+                    exit_ip=str(row["exit_ip"] or ""),
                 )
                 for row in rows
             ]

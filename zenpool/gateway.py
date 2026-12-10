@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import hmac
+import ipaddress
 import threading
 import time
 import uuid
@@ -395,6 +396,10 @@ class ForwardProxy:
             and (expected_node_id is None or s.node_id == expected_node_id)
             and (region_filter is None or _matches_region(s.name, region_filter))
         ]
+        if region_filter is not None and candidates:
+            non_anycast = [s for s in candidates if not _is_anycast_cdn_ip(s.exit_ip)]
+            if non_anycast:
+                candidates = non_anycast
         with self._lock:
             candidates = [
                 s for s in candidates
@@ -554,6 +559,36 @@ _REGION_ALIASES: dict[str, tuple[str, ...]] = {
     "DE": ("德国", "法兰克福"),
     "KR": ("韩国", "首尔"),
 }
+
+
+_CLOUDFLARE_ANYCAST_NETS = (
+    ipaddress.ip_network("104.16.0.0/12"),
+    ipaddress.ip_network("172.64.0.0/13"),
+    ipaddress.ip_network("162.158.0.0/15"),
+    ipaddress.ip_network("108.162.192.0/18"),
+    ipaddress.ip_network("198.41.128.0/17"),
+    ipaddress.ip_network("188.114.96.0/20"),
+    ipaddress.ip_network("190.93.240.0/20"),
+    ipaddress.ip_network("197.234.240.0/22"),
+    ipaddress.ip_network("141.101.64.0/18"),
+    ipaddress.ip_network("173.245.48.0/20"),
+    ipaddress.ip_network("103.21.244.0/22"),
+    ipaddress.ip_network("103.22.200.0/22"),
+    ipaddress.ip_network("103.31.4.0/22"),
+)
+
+
+def _is_anycast_cdn_ip(ip_str: str) -> bool:
+    raw = (ip_str or "").strip()
+    if not raw:
+        return False
+    try:
+        addr = ipaddress.ip_address(raw)
+    except ValueError:
+        return False
+    if addr.version != 4:
+        return False
+    return any(addr in net for net in _CLOUDFLARE_ANYCAST_NETS)
 
 
 def _matches_region(name: str, region: str) -> bool:
