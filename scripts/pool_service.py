@@ -23,6 +23,7 @@ if hasattr(sys.stdout, "reconfigure"):
 import requests
 
 from zenpool.gateway import ForwardProxy, GatewaySettings
+from zenpool.geo_audit import GeoAuditMonitor
 from zenpool.ipapi import ExitIPClient
 from zenpool.mihomo import MihomoProcess, render_config
 from zenpool.pool import PoolManager, PoolSettings
@@ -120,6 +121,9 @@ class ControlServer(ThreadingHTTPServer):
 def _render_prometheus(manager: PoolManager, leases: LeaseManager | None,
                        gateway: ForwardProxy | None) -> str:
     snap = manager.store.snapshot()
+    active_slots = manager.store.active_slots()
+    google_clean = sum(1 for s in active_slots if s.google_clean == 1)
+    google_dirty = sum(1 for s in active_slots if s.google_clean == 0)
     lines = [
         "# TYPE zenpool_members_total gauge",
         f"zenpool_members_total {snap['members']}",
@@ -129,6 +133,10 @@ def _render_prometheus(manager: PoolManager, leases: LeaseManager | None,
         f"zenpool_slots_ready {snap['ready']}",
         "# TYPE zenpool_slots_degraded gauge",
         f"zenpool_slots_degraded {snap['degraded']}",
+        "# TYPE zenpool_slots_google_clean gauge",
+        f"zenpool_slots_google_clean {google_clean}",
+        "# TYPE zenpool_slots_google_dirty gauge",
+        f"zenpool_slots_google_dirty {google_dirty}",
     ]
     if leases is not None:
         lines.extend([
@@ -153,7 +161,8 @@ def _render_prometheus(manager: PoolManager, leases: LeaseManager | None,
 
 
 def make_handler(manager: PoolManager, leases: LeaseManager | None = None,
-                 gateway: ForwardProxy | None = None, *,
+                 gateway: ForwardProxy | None = None,
+                 geo_audit: GeoAuditMonitor | None = None, *,
                  request_timeout: float = 15.0):
     class Handler(BaseHTTPRequestHandler):
         server_version = "zenpool-control/2.1"
@@ -247,6 +256,14 @@ def make_handler(manager: PoolManager, leases: LeaseManager | None = None,
         def do_POST(self):
             path = urlparse(self.path).path
             try:
+                if path == "/geo-audit":
+                    if geo_audit is None:
+                        self._json(503, {"error": "geo_audit_disabled"})
+                        return
+                    self.request.settimeout(max(request_timeout, 60.0))
+                    self._json(200, geo_audit.trigger_now())
+                    return
+
                 if path == "/v1/lease":
                     project = self._project()
                     data = self._read_json()
@@ -338,6 +355,7 @@ def main() -> int:
     parser.add_argument("--require-lease", action="store_true",
                         help="require active ls_<id> lease credentials on the proxy gateway")
     parser.add_argument("--refresh-hours", default="9,15")
+    parser.add_argument("--max-slots", type=int, default=40)
     parser.add_argument("--max-leases-per-slot", type=int, default=50)
     parser.add_argument("--slot-ready-timeout", type=float, default=30.0,
                         help="seconds the slot listeners may take to bind after a reload")
@@ -349,6 +367,10 @@ def main() -> int:
     parser.add_argument("--health-fallback-target",
                         default="https://cp.cloudflare.com/generate_204")
     parser.add_argument("--health-max-fail-fraction", type=float, default=0.5)
+    parser.add_argument("--geo-audit-interval", type=float, default=900.0,
+                        help="seconds between real exit-country and Google-clean audits (0 disables)")
+    parser.add_argument("--geo-audit-timeout", type=float, default=8.0)
+    parser.add_argument("--geo-audit-workers", type=int, default=6)
     parser.add_argument("--retention-days", type=float, default=7.0)
     args = parser.parse_args()
 
@@ -383,6 +405,7 @@ def main() -> int:
         MihomoProcess(Path(args.mihomo), state / "mihomo-pool", "http://127.0.0.1:19094"),
         base_proxy_file,
         settings=PoolSettings(external_controller="127.0.0.1:19094",
+                              max_slots=max(1, args.max_slots),
                               gateway_host=gateway_public_host,
                               gateway_port=args.proxy_port, gateway_password=gateway_password,
                               slot_ready_timeout=max(5.0, args.slot_ready_timeout)),
@@ -403,8 +426,19 @@ def main() -> int:
         direct_auth=leases.resolve_direct_auth,
     )
 
+    geo_audit: GeoAuditMonitor | None = None
+    if args.geo_audit_interval > 0:
+        geo_audit = GeoAuditMonitor(
+            store,
+            interval=args.geo_audit_interval,
+            initial_delay=5.0,
+            timeout=args.geo_audit_timeout,
+            workers=args.geo_audit_workers,
+            log=print,
+        )
+
     control = ControlServer(("127.0.0.1", args.control_port),
-                            make_handler(manager, leases, gateway))
+                            make_handler(manager, leases, gateway, geo_audit))
     refresh_hours = sorted({int(x.strip()) for x in args.refresh_hours.split(",") if x.strip()})
     if not refresh_hours or any(hour < 0 or hour > 23 for hour in refresh_hours):
         raise SystemExit("--refresh-hours must be comma-separated hours 0..23")
@@ -444,8 +478,11 @@ def main() -> int:
                                retention_seconds=retention_seconds,
                                log=print)
         health.start()
+        if geo_audit is not None:
+            geo_audit.start()
         print(f"status: http://127.0.0.1:{args.control_port}/status")
         print(f"metrics: http://127.0.0.1:{args.control_port}/metrics")
+        print(f"geo-audit: POST http://127.0.0.1:{args.control_port}/geo-audit")
         print(f"tenant status: http://127.0.0.1:{args.control_port}/v1/status")
         print(f"base proxyfile: {base_proxy_file}")
 
@@ -469,6 +506,9 @@ def main() -> int:
         pass
     finally:
         shutdown.set()
+        if geo_audit is not None:
+            geo_audit.stop()
+            geo_audit.join(timeout=5)
         if health is not None:
             health.stop()
             health.join(timeout=5)

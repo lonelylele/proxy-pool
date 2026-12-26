@@ -17,7 +17,11 @@
 - 封禁后自动轮换该项目粘在该 slot 上的会话
 - 项目配额、单 slot 并发上限
 - 全局健康监控：每 30 秒用真实 HTTPS 探测每个 slot，连续 3 次失败才移除并补位
-- 控制 API：租借、回报、轮换、释放、项目状态
+- 真实出口国家 + Google 防送中审计（`GeoAuditMonitor`）：定期核验每个 slot 的真实出口 IP 国家（`ipinfo.io` / `api.country.is`）与 YouTube `INNERTUBE_CONTEXT_GL` / Premium 可用性（零 API 配额消耗），自动识别"挂羊头卖狗肉"的假美区节点与被 Google 送中的 IP
+- 智能路由用户名（`require_lease=False` 时可用）：
+  - `best` / `best-<CC>`：按最低负载和延迟选节点；已审计时按真实 `exit_country` 匹配而非轻信节点名称
+  - `best-google` / `best-google-<CC>`：严格路由到已通过 Google 洁净审计的槽位（排除 HK/CN/受限地区及送中 IP，优先 US/JP/TW/KR/SG）
+- 控制 API：租借、回报、轮换、释放、项目状态、`POST /geo-audit` 手动触发地理审计
 
 ## 结构
 
@@ -29,10 +33,12 @@ zenpool/                    通用池核心
   store.py                  节点/slot/全局状态
   pool.py                   slot 选择、mihomo 应用、基础 proxyfile
   gateway.py                HTTP CONNECT 转发代理
+  geo_audit.py              真实出口国家与 Google 防送中审计
   tenant.py                 项目/目标/租约/项目级信誉/健康监控
 scripts/
   pool_service.py           常驻服务 + 控制 API
   pool_admin.py             项目/目标管理 CLI
+  geo_audit.py              槽位真实出口与 Google 洁净度查看/实测 CLI
   dev/                      一次性探测、smoke、stage1 实验脚本
 
 docs/

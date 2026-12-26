@@ -354,6 +354,118 @@ class TestForwardProxy(unittest.TestCase):
         self.assertEqual(picked_us.node_id, "node-us")
         self.assertIsNone(proxy._pick_slot(region_filter="FR"))
 
+    def test_best_user_parser_and_real_country_google_clean_routing(self):
+        from zenpool.gateway import _parse_best_user
+
+        self.assertEqual(_parse_best_user("best"), (False, None))
+        self.assertEqual(_parse_best_user("best-any"), (False, None))
+        self.assertEqual(_parse_best_user("best-us"), (False, "US"))
+        self.assertEqual(_parse_best_user("best-google"), (True, None))
+        self.assertEqual(_parse_best_user("best-google-any"), (True, None))
+        self.assertEqual(_parse_best_user("best-google-sg"), (True, "SG"))
+        self.assertIsNone(_parse_best_user("slot-31000"))
+
+        now = time.time()
+        with self.store._db:
+            # Remove default node-1 so slot selection is crystal clear.
+            self.store._db.execute("DELETE FROM members")
+            rows = [
+                # Fast mislabeled US node whose real exit IP is HK (google_clean=0)
+                ("n-fake-us", "US-Los Angeles-Fake", "2.2.2.1", 40, 31001, "HK", "HK", 0),
+                # Fast US node poisoned ("送中") by Google (google_clean=0)
+                ("n-us-cn", "US-SentToCN", "2.2.2.2", 50, 31002, "US", "CN", 0),
+                # Clean NL node (faster than US, but lower Google country preference)
+                ("n-nl-ok", "NL-Amsterdam", "2.2.2.3", 80, 31003, "NL", "NL", 1),
+                # Clean US node (highest Google country preference)
+                ("n-us-ok", "US-SanJose-Clean", "2.2.2.4", 150, 31004, "US", "US", 1),
+                # Dirty SG node
+                ("n-sg-bad", "SG-SentToCN", "2.2.2.5", 60, 31005, "SG", "CN", 0),
+            ]
+            for nid, name, ip, delay, port, cc, gl, gclean in rows:
+                self.store._db.execute(
+                    "INSERT INTO members(node_id,name,type,server,port,params_json,exit_ip,"
+                    "exit_mode,delay_ms,state,slot_port,last_seen,exit_country,google_gl,"
+                    "google_clean,geo_checked_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (nid, name, "http", "1.1.1.1", 443, "{}", ip, ExitMode.STATIC.value,
+                     delay, SlotState.ACTIVE.value, port, now, cc, gl, gclean, now),
+                )
+
+        proxy = ForwardProxy(
+            self.store,
+            GatewaySettings(port=0, username="*", password="pw",
+                            require_lease=False, connect_timeout=1),
+            log=lambda _: None,
+        )
+
+        # best-us must ignore fake-US (exit_country=HK) AND avoid dirty US/CN when clean US exists.
+        picked_us = proxy._pick_slot(region_filter="US")
+        self.assertIsNotNone(picked_us)
+        self.assertEqual(picked_us.node_id, "n-us-ok")
+
+        # best-google strictly skips HK/CN and prefers US over faster NL.
+        picked_google = proxy._pick_slot(google_clean_only=True)
+        self.assertIsNotNone(picked_google)
+        self.assertEqual(picked_google.node_id, "n-us-ok")
+
+        # best-google-nl picks clean NL.
+        picked_gnl = proxy._pick_slot(region_filter="NL", google_clean_only=True)
+        self.assertIsNotNone(picked_gnl)
+        self.assertEqual(picked_gnl.node_id, "n-nl-ok")
+
+        # best-google-sg must return None (503) rather than routing to dirty SG/CN.
+        self.assertIsNone(proxy._pick_slot(region_filter="SG", google_clean_only=True))
+
+    def test_best_google_startup_grace_and_connect_end_to_end(self):
+        # When slots are not yet geo-audited (google_clean=-1), best-google skips
+        # HK-named slots and connects cleanly to an unaudited non-blocked slot.
+        with self.store._db:
+            self.store._db.execute(
+                "UPDATE members SET name='US-Startup', exit_country='', google_clean=-1 "
+                "WHERE node_id='node-1'"
+            )
+            self.store._db.execute(
+                "INSERT INTO members(node_id,name,type,server,port,params_json,exit_ip,"
+                "exit_mode,delay_ms,state,slot_port,last_seen,exit_country,google_clean) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                ("node-hk", "HK-Hong Kong-Fast", "http", "1.1.1.2", 443, "{}", "3.3.3.3",
+                 ExitMode.STATIC.value, 10, SlotState.ACTIVE.value, self.slot_port + 50,
+                 time.time(), "", -1),
+            )
+
+        proxy = ForwardProxy(
+            self.store,
+            GatewaySettings(port=0, username="*", password="pw",
+                            require_lease=False, connect_timeout=1),
+            log=lambda _: None,
+        )
+        proxy.start()
+        port = proxy._server.getsockname()[1]
+        try:
+            auth = base64.b64encode(b"best-google:pw").decode()
+            c = socket.create_connection(("127.0.0.1", port), timeout=2)
+            c.sendall((
+                "CONNECT generativelanguage.googleapis.com:443 HTTP/1.1\r\n"
+                f"Proxy-Authorization: Basic {auth}\r\n\r\n"
+            ).encode())
+            resp = b""
+            while b"\r\n\r\n" not in resp:
+                resp += c.recv(1024)
+            self.assertIn(b"200 Connection established", resp)
+            c.close()
+
+            # Once node-1 is proven dirty (google_clean=0), best-google must reject with 503.
+            self.store.update_geo_audit("node-1", exit_country="US", google_gl="CN", google_clean=0)
+            self.store.update_geo_audit("node-hk", exit_country="HK", google_gl="HK", google_clean=0)
+            c2 = socket.create_connection(("127.0.0.1", port), timeout=2)
+            c2.sendall((
+                "CONNECT generativelanguage.googleapis.com:443 HTTP/1.1\r\n"
+                f"Proxy-Authorization: Basic {auth}\r\n\r\n"
+            ).encode())
+            self.assertIn(b"503 No active proxy slots", c2.recv(2048))
+            c2.close()
+        finally:
+            proxy.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

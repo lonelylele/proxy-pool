@@ -7,6 +7,10 @@ Authentication modes when ``settings.username == "*"``:
 - ``ls_<id>:<password>``: validated against the active tenant lease table via
   ``lease_resolver`` (revoked, expired, or blocked leases are rejected immediately).
 - ``slot-<port>:<password>``: direct slot pinning (disabled when ``require_lease=True``).
+- ``best[:<password>]`` / ``best-<cc>:<password>``: lowest-load healthy slot
+  (matching real audited ``exit_country`` when available, otherwise node name).
+- ``best-google:<password>`` / ``best-google-<cc>:<password>``: strictly prefers
+  geo-audited Google-clean slots (non-HK/CN/restricted and not Google "送中").
 """
 from __future__ import annotations
 
@@ -21,6 +25,7 @@ from collections import deque
 from dataclasses import dataclass
 from typing import Callable
 
+from .geo_audit import DEFAULT_GOOGLE_PREFERRED, GOOGLE_BLOCKED_COUNTRIES
 from .store import ActiveSlot, PoolStore
 
 
@@ -190,6 +195,7 @@ class ForwardProxy:
             forced_port: int | None = None
             expected_node_id: str | None = None
             region_filter: str | None = None
+            google_clean_only: bool = False
             if self.settings.username == "*":
                 credentials = _basic_auth(lines[1:])
                 if credentials is None:
@@ -215,10 +221,10 @@ class ForwardProxy:
                             self._inc_stat("rejected_407")
                             await _proxy_auth_required_async(client_writer)
                             return
-                    elif not self.settings.require_lease and (user == "best" or user.startswith("best-")):
-                        region_tag = user[5:].strip().upper() if user.startswith("best-") else ""
-                        if region_tag and region_tag != "ANY":
-                            region_filter = region_tag
+                    elif not self.settings.require_lease and (
+                        best_spec := _parse_best_user(user)
+                    ) is not None:
+                        google_clean_only, region_filter = best_spec
                     else:
                         self._inc_stat("rejected_407")
                         await _proxy_auth_required_async(client_writer)
@@ -259,6 +265,7 @@ class ForwardProxy:
                 forced_port,
                 expected_node_id=expected_node_id,
                 region_filter=region_filter,
+                google_clean_only=google_clean_only,
                 reserve=True,
             )
             if slot is None:
@@ -385,6 +392,7 @@ class ForwardProxy:
         *,
         expected_node_id: str | None = None,
         region_filter: str | None = None,
+        google_clean_only: bool = False,
         reserve: bool = False,
     ) -> ActiveSlot | None:
         now = time.time()
@@ -394,12 +402,33 @@ class ForwardProxy:
             if s.ban_until <= now
             and (forced_port is None or s.port == forced_port)
             and (expected_node_id is None or s.node_id == expected_node_id)
-            and (region_filter is None or _matches_region(s.name, region_filter))
+            and (region_filter is None or _slot_matches_region(s, region_filter))
         ]
-        if region_filter is not None and candidates:
+        if (region_filter is not None or google_clean_only) and candidates:
             non_anycast = [s for s in candidates if not _is_anycast_cdn_ip(s.exit_ip)]
             if non_anycast:
                 candidates = non_anycast
+        if google_clean_only and candidates:
+            clean = [s for s in candidates if s.google_clean == 1]
+            if clean:
+                candidates = clean
+            else:
+                # Startup grace period: before the first geo audit finishes,
+                # allow unaudited slots (-1) that do not look blocked, while
+                # strictly refusing slots already proven dirty/blocked (0).
+                unaudited = [
+                    s for s in candidates
+                    if s.google_clean == -1 and not _looks_google_blocked(s)
+                ]
+                candidates = unaudited
+        elif (
+            region_filter is not None
+            and region_filter not in GOOGLE_BLOCKED_COUNTRIES
+            and candidates
+        ):
+            not_dirty = [s for s in candidates if s.google_clean != 0]
+            if not_dirty:
+                candidates = not_dirty
         with self._lock:
             candidates = [
                 s for s in candidates
@@ -407,7 +436,17 @@ class ForwardProxy:
             ]
             if not candidates:
                 return None
-            candidates.sort(key=lambda s: (self._inflight.get(s.port, 0), s.delay_ms, s.node_id))
+            if google_clean_only and region_filter is None:
+                candidates.sort(
+                    key=lambda s: (
+                        self._inflight.get(s.port, 0),
+                        _google_country_rank(s.exit_country),
+                        s.delay_ms,
+                        s.node_id,
+                    )
+                )
+            else:
+                candidates.sort(key=lambda s: (self._inflight.get(s.port, 0), s.delay_ms, s.node_id))
             picked = candidates[0]
             if reserve:
                 self._inflight[picked.port] = self._inflight.get(picked.port, 0) + 1
@@ -547,6 +586,54 @@ def _parse_slot_user(username: str) -> int | None:
         return int(username[5:])
     except ValueError:
         return None
+
+
+def _parse_best_user(username: str) -> tuple[bool, str | None] | None:
+    """Parse ``best``, ``best-<cc>``, ``best-google``, or ``best-google-<cc>``."""
+    raw = (username or "").strip()
+    low = raw.lower()
+    if low == "best":
+        return False, None
+    if not low.startswith("best-"):
+        return None
+    suffix = raw[5:].strip().upper()
+    if not suffix or suffix == "ANY":
+        return False, None
+    if suffix == "GOOGLE":
+        return True, None
+    if suffix.startswith("GOOGLE-"):
+        cc = suffix[7:].strip()
+        if not cc or cc == "ANY":
+            return True, None
+        return True, cc
+    return False, suffix
+
+
+_GOOGLE_PREF_INDEX: dict[str, int] = {
+    cc: idx for idx, cc in enumerate(DEFAULT_GOOGLE_PREFERRED)
+}
+
+
+def _google_country_rank(exit_country: str) -> int:
+    cc = (exit_country or "").strip().upper()
+    return _GOOGLE_PREF_INDEX.get(cc, len(_GOOGLE_PREF_INDEX))
+
+
+def _slot_matches_region(slot: ActiveSlot, region: str) -> bool:
+    code = (region or "").strip().upper()
+    if not code:
+        return True
+    real_cc = (slot.exit_country or "").strip().upper()
+    if real_cc:
+        return real_cc == code
+    return _matches_region(slot.name, code)
+
+
+def _looks_google_blocked(slot: ActiveSlot) -> bool:
+    real_cc = (slot.exit_country or "").strip().upper()
+    if real_cc:
+        return real_cc in GOOGLE_BLOCKED_COUNTRIES
+    return any(_matches_region(slot.name, cc) for cc in GOOGLE_BLOCKED_COUNTRIES)
 
 
 _REGION_ALIASES: dict[str, tuple[str, ...]] = {

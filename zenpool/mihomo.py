@@ -72,6 +72,7 @@ def render_config(
     return {
         "log-level": log_level,
         "mode": "rule",
+        "ipv6": False,
         "external-controller": external_controller,
         "proxies": [_node_payload(n) for n in nodes],
         "proxy-groups": [],
@@ -92,6 +93,7 @@ def render_config(
 def _node_payload(node: Node) -> dict:
     payload = {"name": node.name, "type": node.type, "server": node.server, "port": node.port}
     payload.update(node.params)
+    payload.setdefault("ip-version", "ipv4")
     return payload
 
 

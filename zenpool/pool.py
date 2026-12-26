@@ -202,7 +202,11 @@ class PoolManager:
                  "exit_ip": m.exit_ip, "exit_mode": m.exit_mode.value,
                  "delay_ms": m.delay_ms, "state": m.state.value,
                  "ban_until": m.ban_until,
-                 "last_seen": m.last_seen}
+                 "last_seen": m.last_seen,
+                 "exit_country": m.exit_country,
+                 "google_gl": m.google_gl,
+                 "google_clean": m.google_clean,
+                 "geo_checked_at": m.geo_checked_at}
                 for m in slots
             ],
         }

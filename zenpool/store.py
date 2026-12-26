@@ -29,6 +29,10 @@ class StoredMember:
     ban_reason: str
     port: int | None
     last_seen: float
+    exit_country: str = ""
+    google_gl: str = ""
+    google_clean: int = -1
+    geo_checked_at: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -41,6 +45,10 @@ class ActiveSlot:
     ban_until: float
     name: str = ""
     exit_ip: str = ""
+    exit_country: str = ""
+    google_gl: str = ""
+    google_clean: int = -1
+    geo_checked_at: float = 0.0
 
 
 class PoolStore:
@@ -78,7 +86,11 @@ class PoolStore:
                 ban_reason TEXT NOT NULL DEFAULT '',
                 slot_port INTEGER UNIQUE,
                 last_seen REAL NOT NULL,
-                last_error TEXT NOT NULL DEFAULT ''
+                last_error TEXT NOT NULL DEFAULT '',
+                exit_country TEXT NOT NULL DEFAULT '',
+                google_gl TEXT NOT NULL DEFAULT '',
+                google_clean INTEGER NOT NULL DEFAULT -1,
+                geo_checked_at REAL NOT NULL DEFAULT 0
             );
             CREATE INDEX IF NOT EXISTS members_exit_ip ON members(exit_ip);
             CREATE INDEX IF NOT EXISTS members_state ON members(state, ban_until);
@@ -94,7 +106,23 @@ class PoolStore:
             );
             """
         )
+        self._migrate_schema()
         self._db.commit()
+
+    def _migrate_schema(self) -> None:
+        cols = {
+            row["name"]
+            for row in self._db.execute("PRAGMA table_info(members)").fetchall()
+        }
+        migrations = (
+            ("exit_country", "ALTER TABLE members ADD COLUMN exit_country TEXT NOT NULL DEFAULT ''"),
+            ("google_gl", "ALTER TABLE members ADD COLUMN google_gl TEXT NOT NULL DEFAULT ''"),
+            ("google_clean", "ALTER TABLE members ADD COLUMN google_clean INTEGER NOT NULL DEFAULT -1"),
+            ("geo_checked_at", "ALTER TABLE members ADD COLUMN geo_checked_at REAL NOT NULL DEFAULT 0"),
+        )
+        for col, stmt in migrations:
+            if col not in cols:
+                self._db.execute(stmt)
 
     def close(self) -> None:
         with self._lock:
@@ -117,11 +145,13 @@ class PoolStore:
                     )
             for result in results:
                 node = result.node
+                geo_cc = (result.geo.country_code.strip().upper()
+                          if result.geo and result.geo.country_code else "")
                 self._db.execute(
                     """INSERT INTO members (
                          node_id,name,type,server,port,params_json,source,exit_ip,exit_mode,
-                         delay_ms,samples_json,state,last_seen,last_error)
-                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                         delay_ms,samples_json,state,last_seen,last_error,exit_country)
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                        ON CONFLICT(node_id) DO UPDATE SET
                          name=excluded.name, type=excluded.type, server=excluded.server,
                          port=excluded.port, params_json=excluded.params_json,
@@ -129,6 +159,9 @@ class PoolStore:
                          exit_mode=excluded.exit_mode, delay_ms=excluded.delay_ms,
                          samples_json=excluded.samples_json, last_seen=excluded.last_seen,
                          last_error='',
+                         exit_country=CASE
+                           WHEN excluded.exit_country!='' THEN excluded.exit_country
+                           ELSE members.exit_country END,
                          -- Keep an existing ACTIVE slot active: reconcile() is what
                          -- decides what actually runs. Demoting here used to leave the
                          -- pool with zero active members whenever the listener reload
@@ -142,7 +175,7 @@ class PoolStore:
                      json.dumps(node.params, ensure_ascii=False), node.source,
                      result.exit_ip, result.exit_mode.value, result.delay_ms,
                      json.dumps(result.samples), SlotState.READY.value, now, result.error,
-                     now),
+                     geo_cc, now),
                 )
 
     def list_members(self, *, include_banned: bool = True) -> list[StoredMember]:
@@ -176,6 +209,10 @@ class PoolStore:
                     samples=tuple(json.loads(row["samples_json"])), state=state,
                     ban_until=ban_until, ban_reason=row["ban_reason"],
                     port=row["slot_port"], last_seen=row["last_seen"],
+                    exit_country=str(row["exit_country"] or ""),
+                    google_gl=str(row["google_gl"] or ""),
+                    google_clean=int(row["google_clean"]) if row["google_clean"] is not None else -1,
+                    geo_checked_at=float(row["geo_checked_at"] or 0.0),
                 ))
             return members
 
@@ -268,7 +305,8 @@ class PoolStore:
             if self._active_cache is not None and self._active_cache_ver == ver:
                 return self._active_cache
             rows = self._db.execute(
-                "SELECT node_id, name, exit_ip, slot_port, delay_ms, ban_until FROM members "
+                "SELECT node_id, name, exit_ip, slot_port, delay_ms, ban_until, "
+                "exit_country, google_gl, google_clean, geo_checked_at FROM members "
                 "WHERE state='active' AND slot_port IS NOT NULL ORDER BY delay_ms ASC"
             ).fetchall()
             slots = [
@@ -279,12 +317,39 @@ class PoolStore:
                     ban_until=float(row["ban_until"]),
                     name=str(row["name"] or ""),
                     exit_ip=str(row["exit_ip"] or ""),
+                    exit_country=str(row["exit_country"] or ""),
+                    google_gl=str(row["google_gl"] or ""),
+                    google_clean=int(row["google_clean"]) if row["google_clean"] is not None else -1,
+                    geo_checked_at=float(row["geo_checked_at"] or 0.0),
                 )
                 for row in rows
             ]
             self._active_cache = slots
             self._active_cache_ver = ver
             return slots
+
+    def update_geo_audit(
+        self,
+        node_id: str,
+        *,
+        exit_country: str = "",
+        google_gl: str = "",
+        google_clean: int = -1,
+        checked_at: float | None = None,
+    ) -> None:
+        ts = float(checked_at if checked_at is not None else time.time())
+        with self._lock, self._db:
+            self._db.execute(
+                "UPDATE members SET exit_country=?, google_gl=?, google_clean=?, geo_checked_at=? "
+                "WHERE node_id=?",
+                (
+                    (exit_country or "").strip().upper(),
+                    (google_gl or "").strip().upper(),
+                    int(google_clean),
+                    ts,
+                    node_id,
+                ),
+            )
 
     def short_cool(self, node_id: str, *, until: float, reason: str,
                    status: int = 0, signal: str = "s4") -> None:

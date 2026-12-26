@@ -57,6 +57,8 @@ class TestRenderConfig(unittest.TestCase):
         self.assertEqual(cfg["listeners"][0]["proxy"], "A")
         self.assertEqual(cfg["rules"], ["MATCH,DIRECT"])
         self.assertEqual(cfg["proxy-groups"], [])
+        self.assertFalse(cfg["ipv6"])
+        self.assertEqual(cfg["proxies"][0]["ip-version"], "ipv4")
 
     def test_duplicate_node_names_rejected(self):
         """重名会让 mihomo 拒绝整份配置、reload 静默失败（实测踩过）。"""
